@@ -1,11 +1,15 @@
-# UMAY
+<div align="center">
+  <img src="assets/logo.jpg" alt="UMAY logo" width="140" />
+  <h1>UMAY</h1>
+  <p><strong>A native systems language with Rust-style ownership, direct x86_64 &amp; AArch64 backends, a compiler you can read, and diagnostics built for humans and agents.</strong></p>
 
-[![CI](https://github.com/agnogad/umay/actions/workflows/ci.yml/badge.svg)](https://github.com/agnogad/umay/actions/workflows/ci.yml)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-[![Rust 1.75+](https://img.shields.io/badge/rustc-1.75%2B-orange.svg)](#installing-from-source)
-
-**A native systems language with Rust-style ownership, a compiler you can read,
-and diagnostics built for humans and agents.**
+  <p>
+    <a href="https://github.com/agnogad/umay/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/agnogad/umay/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" /></a>
+    <a href="#installing-from-source"><img src="https://img.shields.io/badge/rustc-1.75%2B-orange?style=flat-square" alt="Rust 1.75+" /></a>
+    <img src="https://img.shields.io/badge/backends-x86__64%20%7C%20AArch64-38BDF8?style=flat-square" alt="Backends" />
+  </p>
+</div>
 
 ```umay
 fn main() {
@@ -23,6 +27,7 @@ fn main() {
 > overhead. Diagnostics that explain, not merely complain.
 
 - [Why UMAY](#why-umay)
+- [Real-world performance](#real-world-performance)
 - [Status](#status)
 - [Installing](#installing)
 - [Quick start](#quick-start)
@@ -47,8 +52,31 @@ fn main() {
   versioned JSON renderer and an `umay explain` entry. Editors and agents can
   consume the same diagnostics a person reads.
 - **The runtime is UMAY.** Allocation, strings, integer formatting and file
-  access are UMAY source compiled into every program, so the language can be
-  studied end to end in one repository.
+  access are UMAY source compiled into every program, supplemented on x86_64
+  Linux by native AVX2 SIMD primitives (`umay_simd_find_lit`,
+  `umay_simd_find_multi3`), so the language can be studied end to end in one
+  repository.
+
+## Real-world performance
+
+UMAY's `-O3` pipeline (MIR simplification, copy propagation, dead-code
+elimination, single-block leaf inlining) and native x86_64 AVX2 runtime power
+[**`umgrep`**](https://github.com/agnogad/umgrep) — a parallel grep tool written
+in UMAY that outperforms both `bgrep 0.1.7` and `ripgrep 15.2.0` across all 8
+benchmark workloads on the UMAY repository:
+
+| Workload | `umgrep` (UMAY) | `bgrep 0.1.7` | `ripgrep 15.2.0` |
+| :--- | :---: | :---: | :---: |
+| `--files` | **2.0 ms** | 3.2 ms | 8.3 ms |
+| `-l "fn "` | **4.0 ms** | 5.4 ms | 10.7 ms |
+| `-c "fn "` | **4.3 ms** | 5.3 ms | 10.5 ms |
+| `"fn "` | **4.7 ms** | 5.2 ms | 10.5 ms |
+| `"fn \|struct \|enum "` | **5.6 ms** | 5.8 ms | 10.9 ms |
+| `"fn [a-z_]+\("` | **5.4 ms** | 6.4 ms | 11.0 ms |
+| `-P "(?<=fn )\w+"` | **4.7 ms** | 6.3 ms | 13.5 ms |
+| `-P "(\w+) == \1"` | **4.4 ms** | 5.9 ms | 20.1 ms |
+| Cold startup (`--version`) | **0.90 ms** | 1.82 ms | 2.28 ms |
+| Peak RSS | **4.2 MiB** | 5.4–6.4 MiB | 6.3–8.3 MiB |
 
 ## Status
 

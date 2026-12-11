@@ -1267,6 +1267,10 @@ fn cmd_build(args: &[String], run: bool) -> u8 {
             }
         }
     };
+    let mut runtime_assembly = runtime_assembly;
+    if target.arch == "x86_64" && target.os == "linux" {
+        runtime_assembly.push_str(SIMD_X86_64_ASM);
+    }
     if let Err(e) = std::fs::write(&runtime_asm, &runtime_assembly) {
         eprintln!("umay: cannot write `{}`: {e}", runtime_asm.display());
         return exit::IO_ERROR;
@@ -1548,3 +1552,416 @@ fn assemble(source: &Path, object: &Path, target: umayc::target::Target) -> Resu
         }
     }
 }
+
+const SIMD_X86_64_ASM: &str = r#"
+    .text
+    .globl umay_simd_find_lit
+    .type umay_simd_find_lit, @function
+umay_simd_find_lit:
+    testq %rcx, %rcx
+    jnz .Lsfl_nz
+    movq %rdi, %rax
+    ret
+.Lsfl_nz:
+    cmpq %rcx, %rsi
+    jae .Lsfl_len_ok
+    xorl %eax, %eax
+    ret
+.Lsfl_len_ok:
+    cmpq $1, %rcx
+    jne .Lsfl_ge2
+    vpbroadcastb (%rdx), %ymm0
+    leaq (%rdi, %rsi), %r8
+.Lsfl1_loop:
+    leaq 32(%rdi), %r10
+    cmpq %r8, %r10
+    ja .Lsfl1_tail
+    vmovdqu (%rdi), %ymm1
+    vpcmpeqb %ymm0, %ymm1, %ymm1
+    vpmovmskb %ymm1, %eax
+    testl %eax, %eax
+    jnz .Lsfl1_hit
+    addq $32, %rdi
+    jmp .Lsfl1_loop
+.Lsfl1_hit:
+    tzcntl %eax, %eax
+    addq %rdi, %rax
+    vzeroupper
+    ret
+.Lsfl1_tail:
+    movzbl (%rdx), %r10d
+.Lsfl1_tloop:
+    cmpq %r8, %rdi
+    jae .Lsfl_notfound
+    cmpb %r10b, (%rdi)
+    je .Lsfl1_tfound
+    incq %rdi
+    jmp .Lsfl1_tloop
+.Lsfl1_tfound:
+    movq %rdi, %rax
+    vzeroupper
+    ret
+
+.Lsfl_ge2:
+    leaq (%rdi, %rsi), %r8
+    subq %rcx, %r8
+    incq %r8
+    leaq -1(%rcx), %r9
+    vpbroadcastb (%rdx), %ymm0
+    vpbroadcastb (%rdx, %r9), %ymm1
+    vpbroadcastb 1(%rdx), %ymm4
+    leaq 32(%rdi), %r10
+    cmpq %r8, %r10
+    ja .Lsfl_tail
+.Lsfl_loop:
+    vmovdqu (%rdi), %ymm2
+    vmovdqu (%rdi, %r9), %ymm3
+    vmovdqu 1(%rdi), %ymm5
+    vpcmpeqb %ymm0, %ymm2, %ymm2
+    vpcmpeqb %ymm1, %ymm3, %ymm3
+    vpcmpeqb %ymm4, %ymm5, %ymm5
+    vpand %ymm2, %ymm3, %ymm2
+    vpand %ymm2, %ymm5, %ymm2
+    vpmovmskb %ymm2, %eax
+    testl %eax, %eax
+    jnz .Lsfl_hit32
+.Lsfl_adv32:
+    addq $32, %rdi
+    leaq 32(%rdi), %r10
+    cmpq %r8, %r10
+    jbe .Lsfl_loop
+    jmp .Lsfl_tail
+
+.Lsfl_hit32:
+    tzcntl %eax, %r10d
+    leaq (%rdi, %r10), %r11
+    cmpq $3, %rcx
+    jbe .Lsfl_ret_r11
+    movq $2, %rsi
+.Lsfl_cmp:
+    movzbl (%r11, %rsi), %r10d
+    cmpb (%rdx, %rsi), %r10b
+    jne .Lsfl_nextbit
+    incq %rsi
+    cmpq %r9, %rsi
+    jb .Lsfl_cmp
+    jmp .Lsfl_ret_r11
+.Lsfl_nextbit:
+    leal -1(%rax), %r10d
+    andl %r10d, %eax
+    jnz .Lsfl_hit32
+    jmp .Lsfl_adv32
+
+.Lsfl_tail:
+    movzbl (%rdx), %r10d
+    movzbl (%rdx, %r9), %esi
+.Lsfl_tloop:
+    cmpq %r8, %rdi
+    jae .Lsfl_notfound
+    cmpb %r10b, (%rdi)
+    jne .Lsfl_tnext
+    cmpb %sil, (%rdi, %r9)
+    jne .Lsfl_tnext
+    cmpq $2, %rcx
+    je .Lsfl_tfound
+    movq $1, %rax
+.Lsfl_tcmp:
+    movzbl (%rdi, %rax), %r11d
+    cmpb (%rdx, %rax), %r11b
+    jne .Lsfl_tnext
+    incq %rax
+    cmpq %r9, %rax
+    jb .Lsfl_tcmp
+.Lsfl_tfound:
+    movq %rdi, %rax
+    vzeroupper
+    ret
+.Lsfl_tnext:
+    incq %rdi
+    jmp .Lsfl_tloop
+
+.Lsfl_ret_r11:
+    movq %r11, %rax
+    vzeroupper
+    ret
+.Lsfl_notfound:
+    xorl %eax, %eax
+    vzeroupper
+    ret
+
+    .globl umay_simd_find_multi3
+    .type umay_simd_find_multi3, @function
+umay_simd_find_multi3:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq 48(%rsp), %r14
+    movq 56(%rsp), %r15
+    leaq (%rdi, %rsi), %r12
+    movq %rcx, %rax
+    cmpq %r9, %rax
+    cmovaq %r9, %rax
+    cmpq %r15, %rax
+    cmovaq %r15, %rax
+    cmpq %rax, %rsi
+    jb .Lm_notfound
+    movq %r12, %r13
+    subq %rax, %r13
+    incq %r13
+
+    cmpq $3, %rax
+    jb .Lm_2byte_init
+    vpbroadcastb (%rdx), %ymm0
+    vpbroadcastb 1(%rdx), %ymm1
+    vpbroadcastb 2(%rdx), %ymm2
+    vpbroadcastb (%r8), %ymm3
+    vpbroadcastb 1(%r8), %ymm4
+    vpbroadcastb 2(%r8), %ymm5
+    vpbroadcastb (%r14), %ymm6
+    vpbroadcastb 1(%r14), %ymm7
+    vpbroadcastb 2(%r14), %ymm8
+    leaq 32(%rdi), %r10
+    cmpq %r13, %r10
+    ja .Lm_tail
+.Lm_loop3:
+    vmovdqu (%rdi), %ymm9
+    vmovdqu 1(%rdi), %ymm10
+    vmovdqu 2(%rdi), %ymm11
+
+    vpcmpeqb %ymm0, %ymm9, %ymm12
+    vpcmpeqb %ymm1, %ymm10, %ymm13
+    vpcmpeqb %ymm2, %ymm11, %ymm14
+    vpand %ymm12, %ymm13, %ymm12
+    vpand %ymm12, %ymm14, %ymm12
+
+    vpcmpeqb %ymm3, %ymm9, %ymm13
+    vpcmpeqb %ymm4, %ymm10, %ymm14
+    vpcmpeqb %ymm5, %ymm11, %ymm15
+    vpand %ymm13, %ymm14, %ymm13
+    vpand %ymm13, %ymm15, %ymm13
+    vpor %ymm12, %ymm13, %ymm12
+
+    vpcmpeqb %ymm6, %ymm9, %ymm13
+    vpcmpeqb %ymm7, %ymm10, %ymm14
+    vpcmpeqb %ymm8, %ymm11, %ymm15
+    vpand %ymm13, %ymm14, %ymm13
+    vpand %ymm13, %ymm15, %ymm13
+    vpor %ymm12, %ymm13, %ymm12
+
+    vpmovmskb %ymm12, %eax
+    testl %eax, %eax
+    jnz .Lm_hit32_3
+.Lm_adv32_3:
+    addq $32, %rdi
+    leaq 32(%rdi), %r10
+    cmpq %r13, %r10
+    jbe .Lm_loop3
+    jmp .Lm_tail
+
+.Lm_hit32_3:
+    tzcntl %eax, %r10d
+    leaq (%rdi, %r10), %rbx
+    leaq (%rbx, %rcx), %r11
+    cmpq %r12, %r11
+    ja .Lm_chk1_3
+    xorl %esi, %esi
+.Lm_cmp0_3:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%rdx, %rsi), %r10b
+    jne .Lm_chk1_3
+    incq %rsi
+    cmpq %rcx, %rsi
+    jb .Lm_cmp0_3
+    jmp .Lm_ret_rbx
+.Lm_chk1_3:
+    leaq (%rbx, %r9), %r11
+    cmpq %r12, %r11
+    ja .Lm_chk2_3
+    xorl %esi, %esi
+.Lm_cmp1_3:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%r8, %rsi), %r10b
+    jne .Lm_chk2_3
+    incq %rsi
+    cmpq %r9, %rsi
+    jb .Lm_cmp1_3
+    jmp .Lm_ret_rbx
+.Lm_chk2_3:
+    leaq (%rbx, %r15), %r11
+    cmpq %r12, %r11
+    ja .Lm_nextbit_3
+    xorl %esi, %esi
+.Lm_cmp2_3:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%r14, %rsi), %r10b
+    jne .Lm_nextbit_3
+    incq %rsi
+    cmpq %r15, %rsi
+    jb .Lm_cmp2_3
+    jmp .Lm_ret_rbx
+.Lm_nextbit_3:
+    leal -1(%rax), %r10d
+    andl %r10d, %eax
+    jnz .Lm_hit32_3
+    jmp .Lm_adv32_3
+
+.Lm_2byte_init:
+    vpbroadcastb (%rdx), %ymm0
+    vpbroadcastb 1(%rdx), %ymm1
+    vpbroadcastb (%r8), %ymm2
+    vpbroadcastb 1(%r8), %ymm3
+    vpbroadcastb (%r14), %ymm4
+    vpbroadcastb 1(%r14), %ymm5
+
+    leaq 32(%rdi), %r10
+    cmpq %r13, %r10
+    ja .Lm_tail
+.Lm_loop:
+    vmovdqu (%rdi), %ymm6
+    vmovdqu 1(%rdi), %ymm7
+    vpcmpeqb %ymm0, %ymm6, %ymm8
+    vpcmpeqb %ymm1, %ymm7, %ymm9
+    vpand %ymm8, %ymm9, %ymm8
+
+    vpcmpeqb %ymm2, %ymm6, %ymm9
+    vpcmpeqb %ymm3, %ymm7, %ymm10
+    vpand %ymm9, %ymm10, %ymm9
+    vpor %ymm8, %ymm9, %ymm8
+
+    vpcmpeqb %ymm4, %ymm6, %ymm9
+    vpcmpeqb %ymm5, %ymm7, %ymm10
+    vpand %ymm9, %ymm10, %ymm9
+    vpor %ymm8, %ymm9, %ymm8
+
+    vpmovmskb %ymm8, %eax
+    testl %eax, %eax
+    jnz .Lm_hit32
+.Lm_adv32:
+    addq $32, %rdi
+    leaq 32(%rdi), %r10
+    cmpq %r13, %r10
+    jbe .Lm_loop
+    jmp .Lm_tail
+
+.Lm_hit32:
+    tzcntl %eax, %r10d
+    leaq (%rdi, %r10), %rbx
+    leaq (%rbx, %rcx), %r11
+    cmpq %r12, %r11
+    ja .Lm_chk1
+    xorl %esi, %esi
+.Lm_cmp0:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%rdx, %rsi), %r10b
+    jne .Lm_chk1
+    incq %rsi
+    cmpq %rcx, %rsi
+    jb .Lm_cmp0
+    jmp .Lm_ret_rbx
+.Lm_chk1:
+    leaq (%rbx, %r9), %r11
+    cmpq %r12, %r11
+    ja .Lm_chk2
+    xorl %esi, %esi
+.Lm_cmp1:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%r8, %rsi), %r10b
+    jne .Lm_chk2
+    incq %rsi
+    cmpq %r9, %rsi
+    jb .Lm_cmp1
+    jmp .Lm_ret_rbx
+.Lm_chk2:
+    leaq (%rbx, %r15), %r11
+    cmpq %r12, %r11
+    ja .Lm_nextbit
+    xorl %esi, %esi
+.Lm_cmp2:
+    movzbl (%rbx, %rsi), %r10d
+    cmpb (%r14, %rsi), %r10b
+    jne .Lm_nextbit
+    incq %rsi
+    cmpq %r15, %rsi
+    jb .Lm_cmp2
+    jmp .Lm_ret_rbx
+.Lm_nextbit:
+    leal -1(%rax), %r10d
+    andl %r10d, %eax
+    jnz .Lm_hit32
+    jmp .Lm_adv32
+
+.Lm_tail:
+    cmpq %r13, %rdi
+    jae .Lm_notfound
+    leaq (%rdi, %rcx), %r11
+    cmpq %r12, %r11
+    ja .Lm_tchk1
+    xorl %esi, %esi
+.Lm_tcmp0:
+    movzbl (%rdi, %rsi), %r10d
+    cmpb (%rdx, %rsi), %r10b
+    jne .Lm_tchk1
+    incq %rsi
+    cmpq %rcx, %rsi
+    jb .Lm_tcmp0
+    jmp .Lm_ret_rdi
+.Lm_tchk1:
+    leaq (%rdi, %r9), %r11
+    cmpq %r12, %r11
+    ja .Lm_tchk2
+    xorl %esi, %esi
+.Lm_tcmp1:
+    movzbl (%rdi, %rsi), %r10d
+    cmpb (%r8, %rsi), %r10b
+    jne .Lm_tchk2
+    incq %rsi
+    cmpq %r9, %rsi
+    jb .Lm_tcmp1
+    jmp .Lm_ret_rdi
+.Lm_tchk2:
+    leaq (%rdi, %r15), %r11
+    cmpq %r12, %r11
+    ja .Lm_tnext
+    xorl %esi, %esi
+.Lm_tcmp2:
+    movzbl (%rdi, %rsi), %r10d
+    cmpb (%r14, %rsi), %r10b
+    jne .Lm_tnext
+    incq %rsi
+    cmpq %r15, %rsi
+    jb .Lm_tcmp2
+    jmp .Lm_ret_rdi
+.Lm_tnext:
+    incq %rdi
+    jmp .Lm_tail
+
+.Lm_ret_rdi:
+    movq %rdi, %rax
+    vzeroupper
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lm_ret_rbx:
+    movq %rbx, %rax
+    vzeroupper
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lm_notfound:
+    xorl %eax, %eax
+    vzeroupper
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+"#;

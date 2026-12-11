@@ -72,6 +72,9 @@ pub fn optimize(program: &mut MirProgram, types: &TyCtxt, level: OptLevel) -> St
     if level == OptLevel::O0 {
         return total;
     }
+    if level >= OptLevel::O3 {
+        inline_small_bodies(program);
+    }
     for body in &mut program.bodies {
         // Repeat the whole pipeline until it stops changing anything. A pass can
         // expose work for an earlier pass — deleting a dead assignment makes a
@@ -517,6 +520,14 @@ pub fn copy_prop(body: &mut Body) -> usize {
                 }
             }
         }
+        if let Terminator::Call { destination: Some(dest), .. } = &block.terminator {
+            if !dest.projection.is_empty() {
+                blocked.insert(dest.local);
+            } else {
+                *assigns.entry(dest.local).or_default() += 1;
+                blocked.insert(dest.local);
+            }
+        }
         // Taking the address of a local, or moving out of it, means its storage
         // identity matters.
         for op in operands_of_block(block) {
@@ -535,7 +546,7 @@ pub fn copy_prop(body: &mut Body) -> usize {
             blocked.insert(*local);
         }
     }
-    source.retain(|local, _| !blocked.contains(local));
+    source.retain(|local, src| !blocked.contains(local) && !blocked.contains(src));
 
     // Resolve chains, so `_3 = copy _2`, `_2 = copy _1` reads `_1`. The bound
     // stops a cycle (which a correct program cannot have) from hanging.
@@ -796,7 +807,7 @@ fn live_out_per_block(body: &Body, _types: &TyCtxt) -> Vec<BTreeSet<LocalId>> {
     let mut live_out: Vec<BTreeSet<LocalId>> = vec![BTreeSet::new(); count];
     let ret_slot = return_slot(body);
 
-    for _ in 0..16 {
+    for _ in 0..256 {
         let mut changed = false;
         for index in (0..count).rev() {
             let block = &body.blocks[index];
@@ -813,7 +824,9 @@ fn live_out_per_block(body: &Body, _types: &TyCtxt) -> Vec<BTreeSet<LocalId>> {
             let mut live = out.clone();
             for stmt in block.statements.iter().rev() {
                 if let Statement::Assign { place, .. } = stmt {
-                    live.remove(&place.local);
+                    if place.projection.is_empty() {
+                        live.remove(&place.local);
+                    }
                 }
                 live.extend(statement_uses(stmt));
             }
@@ -947,6 +960,195 @@ fn borrowed_places(block: &BasicBlock) -> Vec<&Place> {
         }
     }
     out
+}
+
+fn inline_small_bodies(program: &mut MirProgram) {
+    let mut eligible: BTreeMap<crate::hir::FnId, Body> = BTreeMap::new();
+    for body in &program.bodies {
+        let Some(fid) = body.fn_id else { continue };
+        if body.name == "main" || body.ret_is_sret || body.entry != BlockId(0) {
+            continue;
+        }
+        if body.blocks.len() > 1 {
+            continue;
+        }
+        let stmt_count: usize = body.blocks.iter().map(|b| b.statements.len()).sum();
+        if stmt_count > 24 {
+            continue;
+        }
+        let mut ok = true;
+        for b in &body.blocks {
+            for s in &b.statements {
+                if let Statement::Assign { value, .. } = s {
+                    if matches!(value, Rvalue::Ref { .. } | Rvalue::Reborrow { .. }) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok {
+                break;
+            }
+            if !matches!(b.terminator, Terminator::Return) {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            eligible.insert(fid, body.clone());
+        }
+    }
+    if eligible.is_empty() {
+        return;
+    }
+
+    for body in &mut program.bodies {
+        let mut inlined = 0usize;
+        let mut b_idx = 0usize;
+        while b_idx < body.blocks.len() && inlined < 24 && body.blocks.len() < 256 {
+            let term = body.blocks[b_idx].terminator.clone();
+            if let Terminator::Call {
+                callee: Operand::Constant(Constant::Fn(fid)),
+                args,
+                destination,
+                target,
+                unwind,
+                span,
+            } = term
+            {
+                if unwind.is_empty() {
+                    if let Some(callee) = eligible.get(&fid) {
+                        if args.len() == callee.arg_count as usize && Some(fid) != body.fn_id {
+                            let local_off = body.locals.len() as u32;
+                            let block_off = body.blocks.len() as u32;
+                            for l in &callee.locals {
+                                let mut cloned = l.clone();
+                                cloned.is_temp = true;
+                                body.locals.push(cloned);
+                            }
+                            for (k, arg) in args.iter().enumerate() {
+                                body.blocks[b_idx].statements.push(Statement::Assign {
+                                    place: Place { local: LocalId(local_off + k as u32), projection: Vec::new() },
+                                    value: Rvalue::Use(arg.clone()),
+                                    span,
+                                });
+                            }
+                            let ret_slot = return_slot(callee);
+                            for cb in &callee.blocks {
+                                let mut nb = cb.clone();
+                                remap_block(&mut nb, local_off, block_off);
+                                if matches!(nb.terminator, Terminator::Return) {
+                                    if let (Some(dest), Some(rs)) = (&destination, ret_slot) {
+                                        nb.statements.push(Statement::Assign {
+                                            place: dest.clone(),
+                                            value: Rvalue::Use(Operand::Copy(Place {
+                                                local: LocalId(rs.0 + local_off),
+                                                projection: Vec::new(),
+                                            })),
+                                            span,
+                                        });
+                                    }
+                                    nb.terminator = Terminator::Goto(target);
+                                }
+                                body.blocks.push(nb);
+                            }
+                            body.blocks[b_idx].terminator = Terminator::Goto(BlockId(block_off));
+                            inlined += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            b_idx += 1;
+        }
+    }
+}
+
+fn remap_block(b: &mut BasicBlock, local_off: u32, block_off: u32) {
+    for stmt in &mut b.statements {
+        match stmt {
+            Statement::Assign { place, value, .. } => {
+                remap_place(place, local_off);
+                remap_rvalue(value, local_off);
+            }
+            Statement::StorageDead(l)
+            | Statement::StorageLive(l)
+            | Statement::SetDropFlag { local: l, .. } => {
+                l.0 += local_off;
+            }
+            Statement::Nop => {}
+        }
+    }
+    match &mut b.terminator {
+        Terminator::Goto(t) => t.0 += block_off,
+        Terminator::SwitchInt { discr, targets, otherwise } => {
+            remap_operand(discr, local_off);
+            for (_, t) in targets {
+                t.0 += block_off;
+            }
+            otherwise.0 += block_off;
+        }
+        Terminator::Call { callee, args, destination, target, unwind, .. } => {
+            remap_operand(callee, local_off);
+            for a in args {
+                remap_operand(a, local_off);
+            }
+            if let Some(d) = destination {
+                remap_place(d, local_off);
+            }
+            target.0 += block_off;
+            for u in unwind {
+                u.0 += block_off;
+            }
+        }
+        Terminator::Drop { place, target } => {
+            remap_place(place, local_off);
+            target.0 += block_off;
+        }
+        Terminator::Return | Terminator::Unreachable => {}
+    }
+}
+
+fn remap_place(p: &mut Place, local_off: u32) {
+    p.local.0 += local_off;
+    for proj in &mut p.projection {
+        if let Projection::Index(op) = proj {
+            remap_operand(op, local_off);
+        }
+    }
+}
+
+fn remap_operand(op: &mut Operand, local_off: u32) {
+    match op {
+        Operand::Copy(p) | Operand::Move(p) => remap_place(p, local_off),
+        Operand::Constant(_) => {}
+    }
+}
+
+fn remap_rvalue(rv: &mut Rvalue, local_off: u32) {
+    match rv {
+        Rvalue::Use(op) | Rvalue::Unary { operand: op, .. } | Rvalue::Cast { operand: op, .. } | Rvalue::PtrToInt(op) => {
+            remap_operand(op, local_off);
+        }
+        Rvalue::PtrOffset { ptr, count } => {
+            remap_operand(ptr, local_off);
+            remap_operand(count, local_off);
+        }
+        Rvalue::Binary { lhs, rhs, .. } => {
+            remap_operand(lhs, local_off);
+            remap_operand(rhs, local_off);
+        }
+        Rvalue::Ref { place, .. } | Rvalue::Reborrow { place, .. } | Rvalue::Len(place) | Rvalue::Discriminant(place) => {
+            remap_place(place, local_off);
+        }
+        Rvalue::Aggregate { operands, .. } => {
+            for op in operands {
+                remap_operand(op, local_off);
+            }
+        }
+        Rvalue::Repeat { operand, .. } => remap_operand(operand, local_off),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
