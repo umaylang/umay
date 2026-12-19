@@ -112,8 +112,42 @@ impl Parser {
         })
     }
 
+    /// Parses left-associative pipeline expressions (`a |> f |> g(b)`).
+    ///
+    /// Desugars directly into calls:
+    /// - `a |> f`       -> `f(a)`
+    /// - `a |> f(b, c)` -> `f(a, b, c)`
+    /// - `a |> s.m(b)`  -> `s.m(a, b)`
+    fn parse_pipe(&mut self) -> Expr {
+        let mut lhs = self.parse_binary(0);
+        while self.at(&TokenKind::PipeGt) {
+            self.advance(); // consume `|>`
+            let rhs = self.parse_postfix();
+            let span = lhs.span.to(rhs.span);
+            lhs = match rhs.kind {
+                ExprKind::Call { callee, mut args, trailing_comma } => {
+                    args.insert(0, lhs);
+                    Expr { kind: ExprKind::Call { callee, args, trailing_comma }, span }
+                }
+                ExprKind::MethodCall { receiver, method, method_span, mut args } => {
+                    args.insert(0, lhs);
+                    Expr { kind: ExprKind::MethodCall { receiver, method, method_span, args }, span }
+                }
+                _ => Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(rhs),
+                        args: vec![lhs],
+                        trailing_comma: false,
+                    },
+                    span,
+                },
+            };
+        }
+        lhs
+    }
+
     fn parse_assign(&mut self) -> Expr {
-        let lhs = self.parse_binary(0);
+        let lhs = self.parse_pipe();
         if let Some(op) = Self::compound_assign_op(self.kind()) {
             let start = lhs.span;
             let op_span = self.span();
@@ -818,7 +852,7 @@ impl Parser {
     fn parse_match(&mut self) -> Expr {
         let start = self.span();
         self.advance(); // match
-        let scrutinee = self.parse_expr();
+        let scrutinee = self.parse_condition();
         if !self.eat(&TokenKind::LBrace) {
             // Tolerate `match x` with a missing body.
             self.error("E0350", "expected `{` to start the `match` body", self.span());

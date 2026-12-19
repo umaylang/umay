@@ -567,6 +567,7 @@ impl<'a> Lexer<'a> {
                 ('&', '=') => Some(TokenKind::AmpEq),
                 ('|', '|') => Some(TokenKind::PipePipe),
                 ('|', '=') => Some(TokenKind::PipeEq),
+                ('|', '>') => Some(TokenKind::PipeGt),
                 ('^', '=') => Some(TokenKind::CaretEq),
                 _ => None,
             };

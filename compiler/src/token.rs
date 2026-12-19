@@ -57,6 +57,7 @@ pub enum TokenKind {
     FatArrow,     // =>
     Pipe,         // |
     PipePipe,     // ||
+    PipeGt,       // |>
     Amp,          // &
     AmpAmp,       // &&
     Star,         // *
@@ -355,6 +356,7 @@ impl TokenKind {
             TokenKind::FatArrow => "=>",
             TokenKind::Pipe => "|",
             TokenKind::PipePipe => "||",
+            TokenKind::PipeGt => "|>",
             TokenKind::Amp => "&",
             TokenKind::AmpAmp => "&&",
             TokenKind::Star => "*",

@@ -36,6 +36,7 @@ impl Parser {
                 | TokenKind::Caret
                 | TokenKind::AmpAmp
                 | TokenKind::PipePipe
+                | TokenKind::PipeGt
                 | TokenKind::Shl
                 | TokenKind::Shr
                 | TokenKind::Comma
@@ -80,6 +81,7 @@ impl Parser {
                 | TokenKind::Caret
                 | TokenKind::AmpAmp
                 | TokenKind::PipePipe
+                | TokenKind::PipeGt
                 | TokenKind::Shl
                 | TokenKind::Shr
                 | TokenKind::Eq

@@ -508,9 +508,10 @@ impl Parser {
                         self.advance();
                         self_param = Some(SelfParam { mutable: false, by_ref: Some(false), span: sp });
                     } else {
-                        match self.parse_param() {
-                            Some(p) => params.push(p),
-                            None => break,
+                        let before = params.len();
+                        params.extend(self.parse_param_group());
+                        if params.len() == before {
+                            break;
                         }
                     }
                     if !self.eat(&TokenKind::Comma) {
@@ -529,6 +530,10 @@ impl Parser {
         }
         let body = if self.at(&TokenKind::LBrace) {
             Some(self.parse_block())
+        } else if self.eat(&TokenKind::Eq) {
+            let expr = self.parse_expr();
+            let span = expr.span;
+            Some(Block { stmts: Vec::new(), tail: Some(Box::new(expr)), span })
         } else if !method {
             self.eat_semi();
             None
@@ -560,31 +565,49 @@ impl Parser {
         })
     }
 
-    fn parse_param(&mut self) -> Option<Param> {
-        let start = self.span();
-        let (name, name_span) = match self.kind().clone() {
-            TokenKind::Ident(name) => {
-                let sp = self.advance().span;
-                (Some(name), sp)
+    /// Parses one parameter or a grouped parameter list sharing a type:
+    /// `a: i64` or `a, b, c: i64`. Desugars directly into `Param` entries.
+    fn parse_param_group(&mut self) -> Vec<Param> {
+        let mut names: Vec<(Option<String>, Span, Span)> = Vec::new();
+        loop {
+            let start = self.span();
+            let (name, name_span) = match self.kind().clone() {
+                TokenKind::Ident(name) => {
+                    let sp = self.advance().span;
+                    (Some(name), sp)
+                }
+                TokenKind::Underscore => {
+                    let sp = self.advance().span;
+                    (None, sp)
+                }
+                other => {
+                    let found = other.describe();
+                    self.diagnostics.push(
+                        Diagnostic::error("E0112", format!("expected a parameter name, found {found}"))
+                            .at(self.span())
+                            .with_cause("function parameters are written `name: Type` or `a, b: Type`"),
+                    );
+                    return Vec::new();
+                }
+            };
+            names.push((name, name_span, start));
+            if self.eat(&TokenKind::Colon) {
+                let ty = self.parse_type();
+                let end = ty.span();
+                return names
+                    .into_iter()
+                    .map(|(n, ns, st)| Param { name: n, name_span: ns, ty: ty.clone(), span: st.to(end) })
+                    .collect();
             }
-            TokenKind::Underscore => {
-                let sp = self.advance().span;
-                (None, sp)
+            if self.at(&TokenKind::Comma)
+                && matches!(self.nth_kind(1), TokenKind::Ident(_) | TokenKind::Underscore)
+            {
+                self.advance(); // consume `,` separating grouped names
+                continue;
             }
-            other => {
-                let found = other.describe();
-                self.diagnostics.push(
-                    Diagnostic::error("E0112", format!("expected a parameter name, found {found}"))
-                        .at(self.span())
-                        .with_cause("function parameters are written `name: Type`"),
-                );
-                return None;
-            }
-        };
-        self.expect(TokenKind::Colon, "E0113", "parameter type annotation");
-        let ty = self.parse_type();
-        let end = ty.span();
-        Some(Param { name, name_span, ty, span: start.to(end) })
+            self.expect(TokenKind::Colon, "E0113", "parameter type annotation");
+            return Vec::new();
+        }
     }
 
     fn parse_generic_params(&mut self) -> Vec<GenericParam> {
