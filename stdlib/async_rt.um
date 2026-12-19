@@ -56,3 +56,108 @@ impl Future<i64> for YieldNow {
 fn sleep(ms: i64) -> Sleep {
     return Sleep { deadline_ms: monotonic_ms() + ms, wakes: 0 }
 }
+
+// ---------------------------------------------------------------------------
+// Cooperative cancellation token
+// ---------------------------------------------------------------------------
+
+struct CancelToken {
+    cancelled: bool,
+}
+
+impl CancelToken {
+    fn new() -> CancelToken = CancelToken { cancelled: false }
+    fn cancel(&mut self) {
+        self.cancelled = true
+    }
+    fn is_cancelled(&self) -> bool = self.cancelled
+}
+
+// ---------------------------------------------------------------------------
+// Real Linux `epoll` I/O reactor (graceful fallback when `epfd < 0`)
+// ---------------------------------------------------------------------------
+
+struct Reactor {
+    epfd: i32,
+    events: *mut u8,
+    max_events: usize,
+    has_buf: bool,
+}
+
+impl Reactor {
+    fn new(max_events: usize) -> Reactor {
+        let cap = if max_events == 0usize { 16usize } else { max_events }
+        let epfd = umay_epoll_create()
+        let events = alloc(cap * umay_epoll_event_stride())
+        return Reactor { epfd: epfd, events: events, max_events: cap, has_buf: true }
+    }
+
+    fn is_epoll(&self) -> bool = self.epfd >= 0
+
+    fn register_read(&self, fd: isize, tag: u64) -> bool {
+        if self.epfd < 0 {
+            return false
+        }
+        return umay_epoll_add(self.epfd, fd, tag)
+    }
+
+    fn unregister(&self, fd: isize) -> bool {
+        if self.epfd < 0 {
+            return false
+        }
+        return umay_epoll_del(self.epfd, fd)
+    }
+
+    // Blocks in the kernel via `epoll_wait` up to `timeout_ms` milliseconds
+    // (zero CPU spin on Linux). Returns ready event count, `0` on timeout,
+    // or `-1` on error / non-epoll target.
+    fn wait_ms(&self, timeout_ms: i32) -> i32 {
+        if self.epfd < 0 {
+            let deadline = monotonic_ms() + (timeout_ms as i64)
+            while monotonic_ms() < deadline {}
+            return 0
+        }
+        return umay_epoll_wait(self.epfd, self.events, self.max_events as i32, timeout_ms)
+    }
+
+    fn event_flags(&self, idx: usize) -> u32 = umay_epoll_event_events(self.events as *const u8, idx)
+    fn event_tag(&self, idx: usize) -> u64 = umay_epoll_event_data(self.events as *const u8, idx)
+
+    fn close(&mut self) {
+        if self.epfd >= 0 {
+            umay_epoll_close(self.epfd)
+            self.epfd = -1
+        }
+        if self.has_buf {
+            dealloc(self.events)
+            self.events = unsafe { 0usize as *mut u8 }
+            self.has_buf = false
+        }
+    }
+}
+
+// Blocks without busy-spinning for `ms` milliseconds using the reactor.
+fn reactor_sleep_ms(reactor: &Reactor, ms: i32) {
+    if ms <= 0 {
+        return
+    }
+    let _ = reactor.wait_ms(ms)
+}
+
+// Waits for a file descriptor to become readable up to `timeout_ms`,
+// checking a cooperative cancellation token if already cancelled.
+// Returns `1` if readable, `0` on timeout, `-1` if cancelled or registration failed.
+fn reactor_wait_readable(reactor: &Reactor, fd: isize, tag: u64, timeout_ms: i32, token: &CancelToken) -> i32 {
+    if token.is_cancelled() {
+        return -1
+    }
+    if !reactor.register_read(fd, tag) {
+        return -1
+    }
+    let n = reactor.wait_ms(timeout_ms)
+    let _ = reactor.unregister(fd)
+    if n > 0 {
+        return 1
+    }
+    return 0
+}

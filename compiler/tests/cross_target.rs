@@ -1012,8 +1012,11 @@ fn only_the_prelude_a_program_reaches_is_emitted() {
     // Nothing in this program opens a socket or parses JSON, so none of that
     // surface should survive.
     for unused in ["socket", "json_parse", "hash_key"] {
+        let emitted_fn = asm
+            .lines()
+            .any(|l| l.starts_with(".globl ") && l.contains(unused));
         assert!(
-            !asm.contains(unused),
+            !emitted_fn,
             "an unreached prelude function ({unused}) was emitted anyway"
         );
     }

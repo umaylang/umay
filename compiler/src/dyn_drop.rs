@@ -126,3 +126,96 @@ pub fn rewrite_owned_dyn_drops(program: &mut MirProgram, types: &mut TyCtxt, hir
 fn is_own(types: &TyCtxt, ty: TyId, defs: &[DefId]) -> bool {
     matches!(types.kind(ty), TyKind::Adt { def, .. } if defs.contains(def))
 }
+
+/// Rewrites `Terminator::Drop` for user-declared structs that define
+/// `fn drop(&mut self)` (either directly in `impl T` or `impl Drop for T`)
+/// into a direct call to that method.
+///
+/// Runs after drop elaboration, ownership checking, and `rewrite_owned_dyn_drops`,
+/// and before optimization so both x86_64 and AArch64 backends get deterministic
+/// user-defined drops with zero backend-specific code.
+pub fn rewrite_user_drops(program: &mut MirProgram, types: &mut TyCtxt, hir: &Hir) {
+    let mut struct_by_name = std::collections::HashMap::new();
+    for s in &hir.structs {
+        struct_by_name.insert(s.name.as_str(), s.def_id);
+    }
+
+    let mut drop_fns = std::collections::HashMap::new();
+    for f in &hir.fns {
+        if f.name == "drop"
+            && f.has_self
+            && f.self_mutable
+            && f.self_by_ref
+            && f.params.len() == 1
+            && f.generics.is_empty()
+            && f.body.is_some()
+        {
+            if let Some(owner) = f.owner.as_deref() {
+                if let Some(&def_id) = struct_by_name.get(owner) {
+                    drop_fns.insert(def_id, f.id);
+                }
+            }
+        }
+    }
+    if drop_fns.is_empty() {
+        return;
+    }
+
+    for body in &mut program.bodies {
+        let targets: Vec<(BlockId, Place, BlockId, crate::hir::FnId, TyId)> = body
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, block)| match &block.terminator {
+                Terminator::Drop { place, target } if place.projection.is_empty() => {
+                    let decl = body.locals.get(place.local.0 as usize)?;
+                    if decl.name == "_ret"
+                        || decl.name.starts_with("__")
+                        || matches!(
+                            decl.name.strip_prefix("_t"),
+                            Some(rest) if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                        )
+                    {
+                        return None;
+                    }
+                    let TyKind::Adt { def, .. } = types.kind(decl.ty) else {
+                        return None;
+                    };
+                    let &drop_fn = drop_fns.get(def)?;
+                    if body.fn_id == Some(drop_fn) {
+                        return None;
+                    }
+                    Some((BlockId(i as u32), place.clone(), *target, drop_fn, decl.ty))
+                }
+                _ => None,
+            })
+            .collect();
+
+        let span = body.span;
+        for (block_id, place, target, drop_fn, local_ty) in targets {
+            let ref_ty = types.ref_mut_to(local_ty);
+            let ref_local = LocalId(body.locals.len() as u32);
+            body.locals.push(LocalDecl {
+                name: "__user_drop_ref".into(),
+                ty: ref_ty,
+                mutable: false,
+                span,
+                is_temp: true,
+            });
+            let block = body.block_mut(block_id);
+            block.statements.push(Statement::Assign {
+                place: Place::local(ref_local),
+                value: Rvalue::Ref { mutable: true, place },
+                span,
+            });
+            block.terminator = Terminator::Call {
+                callee: Operand::Constant(Constant::Fn(drop_fn)),
+                args: vec![Operand::Copy(Place::local(ref_local))],
+                destination: None,
+                target,
+                unwind: Vec::new(),
+                span,
+            };
+        }
+    }
+}

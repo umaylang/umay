@@ -640,10 +640,38 @@ fn describe(text: &str, name: &str, word: &str) -> Option<String> {
     for symbol in metadata::symbols_or_empty_at(name, text) {
         if symbol.name() == word || symbol.name().ends_with(&format!("::{word}")) {
             let (_, _, detail) = symbol_summary(&symbol);
-            return Some(format!("```umay\n{detail}\n```"));
+            let mut md = format!("```umay\n{detail}\n```");
+            let contracts = extract_fn_contracts(text, word);
+            if !contracts.is_empty() {
+                md.push_str("\n\n**Contracts**\n```umay\n");
+                md.push_str(&contracts.join("\n"));
+                md.push_str("\n```");
+            }
+            return Some(md);
         }
     }
     None
+}
+
+/// Scans `text` for `requires { ... }` / `ensures { ... }` clauses attached to
+/// the function named `word` so LSP hover surfaces active contracts.
+fn extract_fn_contracts(text: &str, word: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let needle = format!("fn {word}(");
+    let Some(start) = text.find(&needle) else {
+        return out;
+    };
+    let tail = &text[start..];
+    // Scan only up to the opening `{` of the body or `=` of an expression body.
+    for line in tail.lines().take(12) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("requires {") || trimmed.starts_with("ensures {") {
+            out.push(trimmed.to_string());
+        } else if !out.is_empty() && (trimmed.starts_with('{') || trimmed.starts_with('=')) {
+            break;
+        }
+    }
+    out
 }
 
 /// Where a name qualified by a module is declared, as a file and a byte offset.

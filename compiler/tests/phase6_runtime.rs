@@ -1585,18 +1585,21 @@ fn bytes_equality_is_bounded_by_the_shorter_length() {
 }
 
 #[test]
-fn let_else_is_refused_rather_than_silently_miscompiled() {
-    // The parser accepts `let ... else`, but nothing runs the block. Reporting it
-    // is the only honest answer: a silent miscompile would bind the tag.
-    build_fails_with(
-        "let_else_refused",
-        "fn main() -> i32 {\n\
-             let value: Option<i64> = Option::None\n\
-             let Option::Some(x) = value else { return 1 }\n\
-             println_i64(x)\n\
+fn let_else_runs_else_branch_on_mismatch() {
+    // `let ... else` is desugared in the parser to `match` (Wave 3/4), so the
+    // `else` branch must actually execute when the pattern does not match.
+    expect_stdout(
+        "let_else_runs_else",
+        "fn check(value: Option<i64>) -> i64 {\n\
+             let Option::Some(x) = value else { return -1i64 }\n\
+             return x\n\
+         }\n\
+         fn main() -> i32 {\n\
+             println_i64(check(Option::None))\n\
+             println_i64(check(Option::Some(42i64)))\n\
              return 0\n\
          }",
-        "E3001",
+        "-1\n42\n",
     );
 }
 
