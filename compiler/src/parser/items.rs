@@ -1249,10 +1249,69 @@ fn recognized_derive(attr: &Attribute) -> bool {
     (attr.name == "test" && attr.args.is_empty())
         || (attr.name == "derive"
             && !attr.args.is_empty()
-            && attr
-                .args
-                .iter()
-                .all(|a| a == "Copy" || a == "Json" || a == "Default" || a == "PartialEq" || a == "Clone"))
+            && attr.args.iter().all(|a| {
+                a == "Copy"
+                    || a == "Json"
+                    || a == "Default"
+                    || a == "PartialEq"
+                    || a == "Clone"
+                    || a == "Hash"
+            }))
+}
+
+/// Synthesizes `impl Name { pub fn hash_u64(&self) -> u64 { ... } }` for `#[derive(Hash)]`
+/// using deterministic FNV-1a 64-bit mixing.
+fn synthesize_derive_hash(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(Hash)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut lines = Vec::new();
+    lines.push("let mut __h: u64 = 14695981039346656037u64".to_string());
+    for field in &s.fields {
+        let fname = &field.name;
+        let mix = match &field.ty {
+            TypeExpr::Path(path) if path.segments.len() == 1 && path.segments[0].args.is_empty() => {
+                match path.segments[0].name.as_str() {
+                    "Bytes" => format!("__h = (__h ^ self.{fname}.hash_u64()) * 1099511628211u64"),
+                    "bool" => format!("__h = (__h ^ (if self.{fname} {{ 1u64 }} else {{ 0u64 }})) * 1099511628211u64"),
+                    "char" | "i8" | "i16" | "i32" | "i64" | "i128"
+                    | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "isize" => {
+                        format!("__h = (__h ^ (self.{fname} as u64)) * 1099511628211u64")
+                    }
+                    _ => format!("__h = (__h ^ self.{fname}.hash_u64()) * 1099511628211u64"),
+                }
+            }
+            _ => {
+                p.diagnostics.push(
+                    Diagnostic::error(
+                        "E0115",
+                        format!("`#[derive(Hash)]` cannot hash field `{fname}` of `{}`", s.name),
+                    )
+                    .at(field.ty.span()),
+                );
+                return None;
+            }
+        };
+        lines.push(mix);
+    }
+    lines.push("return __h".to_string());
+    let sname = &s.name;
+    let body = lines.join("\n        ");
+    let src = format!("impl {sname} {{\n    pub fn hash_u64(&self) -> u64 {{\n        {body}\n    }}\n}}\n");
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Synthesizes `impl Name { pub fn clone(&self) -> Name { ... } }` for `#[derive(Clone)]`.
@@ -1567,6 +1626,9 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             let wants_clone = attrs
                 .iter()
                 .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Clone"));
+            let wants_hash = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Hash"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
             if wants_json {
@@ -1586,6 +1648,11 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             }
             if wants_clone {
                 if let Some(impl_item) = synthesize_derive_clone(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
+            if wants_hash {
+                if let Some(impl_item) = synthesize_derive_hash(s, p) {
                     p.pending_items.push(impl_item);
                 }
             }
@@ -1678,18 +1745,29 @@ fn eval_const_val(expr: &Expr, env: &std::collections::HashMap<&str, ConstVal>) 
 
 fn check_static_contract_calls(p: &mut Parser, items: &[Item]) {
     let contracts = p.fn_contracts.clone();
+    let mut consts: std::collections::HashMap<String, ConstVal> = std::collections::HashMap::new();
+    let empty_env: std::collections::HashMap<&str, ConstVal> = std::collections::HashMap::new();
+    for item in items {
+        if let Item::Const(c) = item {
+            if let Some(v) = eval_const_val(&c.value, &empty_env) {
+                consts.insert(c.name.clone(), v);
+            }
+        }
+    }
     let mut warnings = Vec::new();
     for item in items {
         match item {
             Item::Fn(f) => {
                 if let Some(body) = &f.body {
-                    scan_block_contracts(body, &contracts, &mut warnings);
+                    let mut scope = consts.clone();
+                    scan_block_contracts(body, &contracts, &mut scope, &mut warnings);
                 }
             }
             Item::Impl(imp) => {
                 for m in &imp.methods {
                     if let Some(body) = &m.body {
-                        scan_block_contracts(body, &contracts, &mut warnings);
+                        let mut scope = consts.clone();
+                        scan_block_contracts(body, &contracts, &mut scope, &mut warnings);
                     }
                 }
             }
@@ -1702,27 +1780,44 @@ fn check_static_contract_calls(p: &mut Parser, items: &[Item]) {
 fn scan_block_contracts(
     block: &Block,
     contracts: &std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
+    scope: &mut std::collections::HashMap<String, ConstVal>,
     out: &mut Vec<Diagnostic>,
 ) {
+    let saved = scope.clone();
     for stmt in &block.stmts {
         match &stmt.kind {
             StmtKind::Let(l) => {
                 if let Some(init) = &l.init {
-                    scan_expr_contracts(init, contracts, out);
+                    scan_expr_contracts(init, contracts, scope, out);
+                    if !l.mutable {
+                        if let PatternKind::Binding { name, mutable: false, .. } = &l.pattern.kind {
+                            let ref_env: std::collections::HashMap<&str, ConstVal> =
+                                scope.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                            if let Some(v) = eval_const_val(init, &ref_env) {
+                                scope.insert(name.clone(), v);
+                            } else {
+                                scope.remove(name);
+                            }
+                        }
+                    } else if let PatternKind::Binding { name, .. } = &l.pattern.kind {
+                        scope.remove(name);
+                    }
                 }
             }
-            StmtKind::Expr(e) => scan_expr_contracts(e, contracts, out),
+            StmtKind::Expr(e) => scan_expr_contracts(e, contracts, scope, out),
             StmtKind::Item(_) => {}
         }
     }
     if let Some(tail) = &block.tail {
-        scan_expr_contracts(tail, contracts, out);
+        scan_expr_contracts(tail, contracts, scope, out);
     }
+    *scope = saved;
 }
 
 fn scan_expr_contracts(
     expr: &Expr,
     contracts: &std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
+    scope: &mut std::collections::HashMap<String, ConstVal>,
     out: &mut Vec<Diagnostic>,
 ) {
     match &expr.kind {
@@ -1736,10 +1831,11 @@ fn scan_expr_contracts(
             };
             if let Some(name) = fname {
                 if let Some((pnames, reqs)) = contracts.get(name) {
-                    let empty = std::collections::HashMap::new();
+                    let outer_env: std::collections::HashMap<&str, ConstVal> =
+                        scope.iter().map(|(k, v)| (k.as_str(), *v)).collect();
                     let mut env = std::collections::HashMap::new();
                     for (pn, arg) in pnames.iter().zip(args.iter()) {
-                        if let Some(v) = eval_const_val(arg, &empty) {
+                        if let Some(v) = eval_const_val(arg, &outer_env) {
                             env.insert(pn.as_str(), v);
                         }
                     }
@@ -1761,45 +1857,47 @@ fn scan_expr_contracts(
                     }
                 }
             }
-            scan_expr_contracts(callee, contracts, out);
+            scan_expr_contracts(callee, contracts, scope, out);
             for a in args {
-                scan_expr_contracts(a, contracts, out);
+                scan_expr_contracts(a, contracts, scope, out);
             }
         }
         ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Defer(b) => {
-            scan_block_contracts(b, contracts, out);
+            scan_block_contracts(b, contracts, scope, out);
         }
         ExprKind::If { cond, then_block, else_branch } => {
-            scan_expr_contracts(cond, contracts, out);
-            scan_block_contracts(then_block, contracts, out);
+            scan_expr_contracts(cond, contracts, scope, out);
+            scan_block_contracts(then_block, contracts, scope, out);
             if let Some(eb) = else_branch {
-                scan_expr_contracts(eb, contracts, out);
+                scan_expr_contracts(eb, contracts, scope, out);
             }
         }
         ExprKind::Match { scrutinee, arms } => {
-            scan_expr_contracts(scrutinee, contracts, out);
+            scan_expr_contracts(scrutinee, contracts, scope, out);
             for arm in arms {
+                let saved = scope.clone();
                 if let Some(g) = &arm.guard {
-                    scan_expr_contracts(g, contracts, out);
+                    scan_expr_contracts(g, contracts, scope, out);
                 }
-                scan_expr_contracts(&arm.body, contracts, out);
+                scan_expr_contracts(&arm.body, contracts, scope, out);
+                *scope = saved;
             }
         }
         ExprKind::While { cond, body } => {
-            scan_expr_contracts(cond, contracts, out);
-            scan_block_contracts(body, contracts, out);
+            scan_expr_contracts(cond, contracts, scope, out);
+            scan_block_contracts(body, contracts, scope, out);
         }
-        ExprKind::Loop { body } => scan_block_contracts(body, contracts, out),
+        ExprKind::Loop { body } => scan_block_contracts(body, contracts, scope, out),
         ExprKind::For { iter, body, .. } => {
-            scan_expr_contracts(iter, contracts, out);
-            scan_block_contracts(body, contracts, out);
+            scan_expr_contracts(iter, contracts, scope, out);
+            scan_block_contracts(body, contracts, scope, out);
         }
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Assign { place: lhs, value: rhs }
         | ExprKind::AssignOp { place: lhs, value: rhs, .. }
         | ExprKind::Index { base: lhs, index: rhs } => {
-            scan_expr_contracts(lhs, contracts, out);
-            scan_expr_contracts(rhs, contracts, out);
+            scan_expr_contracts(lhs, contracts, scope, out);
+            scan_expr_contracts(rhs, contracts, scope, out);
         }
         ExprKind::Unary { operand, .. }
         | ExprKind::Ref { operand, .. }
@@ -1808,23 +1906,26 @@ fn scan_expr_contracts(
         | ExprKind::Move(operand)
         | ExprKind::Await { base: operand, .. }
         | ExprKind::FieldAccess { base: operand, .. } => {
-            scan_expr_contracts(operand, contracts, out);
+            scan_expr_contracts(operand, contracts, scope, out);
         }
         ExprKind::Return(Some(v)) | ExprKind::Break(Some(v)) => {
-            scan_expr_contracts(v, contracts, out);
+            scan_expr_contracts(v, contracts, scope, out);
         }
         ExprKind::MethodCall { receiver, args, .. } => {
-            scan_expr_contracts(receiver, contracts, out);
+            scan_expr_contracts(receiver, contracts, scope, out);
             for a in args {
-                scan_expr_contracts(a, contracts, out);
+                scan_expr_contracts(a, contracts, scope, out);
             }
         }
         ExprKind::ArrayLit { elems } | ExprKind::Tuple { elems } => {
             for e in elems {
-                scan_expr_contracts(e, contracts, out);
+                scan_expr_contracts(e, contracts, scope, out);
             }
         }
-        ExprKind::Closure { body, .. } => scan_expr_contracts(body, contracts, out),
+        ExprKind::Closure { body, .. } => {
+            let mut inner = scope.clone();
+            scan_expr_contracts(body, contracts, &mut inner, out);
+        }
         _ => {}
     }
 }

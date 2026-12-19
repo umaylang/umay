@@ -88,7 +88,8 @@ COMMANDS:
                        (--emit-stdout writes the module to stdout instead)
     build <file>       Compile to an executable in dist/
     run <file>         Compile and run it, reporting its exit status
-    test <files...>    Discover and run `#[test]` functions (isolated per test)
+    test [--filter <sub..>] <files...>
+                       Discover and run `#[test]` functions (isolated per test)
     asm <file>         Print the generated assembly
     ast <file>         Print the parsed syntax tree
     expand <file>      Print macro-expanded source (--format json for spans)
@@ -1072,13 +1073,28 @@ fn entry_from_manifest() -> Result<String, u8> {
 }
 
 fn cmd_test(args: &[String]) -> u8 {
-    if args.is_empty() {
+    let mut filter: Option<&str> = None;
+    let mut files: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--filter" && i + 1 < args.len() {
+            filter = Some(args[i + 1].as_str());
+            i += 2;
+        } else if let Some(val) = args[i].strip_prefix("--filter=") {
+            filter = Some(val);
+            i += 1;
+        } else {
+            files.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    if files.is_empty() {
         eprintln!("umay: `test` takes one or more source file paths");
         return exit::USAGE;
     }
     let mut overall = exit::OK;
-    for file in args {
-        let code = run_test_file(file);
+    for file in files {
+        let code = run_test_file(file, filter);
         if code != exit::OK {
             overall = code;
         }
@@ -1086,7 +1102,7 @@ fn cmd_test(args: &[String]) -> u8 {
     overall
 }
 
-fn run_test_file(file: &str) -> u8 {
+fn run_test_file(file: &str, filter: Option<&str>) -> u8 {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) => {
@@ -1108,7 +1124,9 @@ fn run_test_file(file: &str) -> u8 {
                     eprintln!("umay: test function `{}` must take no parameters", f.name);
                     return exit::USAGE;
                 }
-                tests.push(f.name.clone());
+                if filter.is_none_or(|sub| f.name.contains(sub)) {
+                    tests.push(f.name.clone());
+                }
             }
         }
     }

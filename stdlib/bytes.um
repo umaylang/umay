@@ -136,6 +136,56 @@ impl Bytes {
     // True when the view starts with a `&str` literal.
     fn starts_with_str(&self, text: &str) -> bool = self.starts_with(Bytes::from_str(text))
 
+    // True when the view ends with a `&str` literal.
+    fn ends_with_str(&self, text: &str) -> bool {
+        let suffix = Bytes::from_str(text)
+        if suffix.len > self.len {
+            return false
+        }
+        return self.from(self.len - suffix.len).equals(&suffix)
+    }
+
+    // True when the view contains a `&str` literal.
+    fn contains_str(&self, text: &str) -> bool {
+        let needle = Bytes::from_str(text)
+        return self.find_slice(needle, 0usize).is_some()
+    }
+
+    // Trims leading and trailing ASCII whitespace (` `, `\t`, `\r`, `\n`).
+    fn trim_ascii(&self) -> Bytes {
+        let mut s: usize = 0usize
+        let mut e: usize = self.len
+        while s < e {
+            let b = self.get(s)
+            if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+                s = s + 1usize
+            } else {
+                break
+            }
+        }
+        while e > s {
+            let b = self.get(e - 1usize)
+            if b == 32u8 || b == 9u8 || b == 13u8 || b == 10u8 {
+                e = e - 1usize
+            } else {
+                break
+            }
+        }
+        return self.range(s, e)
+    }
+
+    // Deterministic 64-bit FNV-1a hash of the byte contents.
+    fn hash_u64(&self) -> u64 {
+        let mut h: u64 = 14695981039346656037u64
+        let mut i: usize = 0usize
+        while i < self.len {
+            h = h ^ (self.get(i) as u64)
+            h = h * 1099511628211u64
+            i = i + 1usize
+        }
+        return h
+    }
+
     // The index of the first `\r\n` at or after `from`.
     fn end_of_line(&self, from: usize) -> Option<usize> {
         return self.find_slice(Bytes { data: "\r\n" as *const u8, len: 2usize }, from)

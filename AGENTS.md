@@ -5,7 +5,7 @@ Guide for AI coding agents writing, checking, and maintaining UMAY programs.
 ## 1. Core Workflow
 
 - Check fast: `umay check <file.um>` (JSON diagnostics: `--json`)
-- Run unit tests: `umay test <files...>` (discovers `#[test] fn ...()`, isolates panics per test, cleans up harness artifacts)
+- Run unit tests: `umay test [--filter <sub..>] <files...>` (discovers `#[test] fn ...()`, isolates panics per test, cleans up harness artifacts)
 - Format: `umay fmt <file.um>`
 - Explain any diagnostic code: `umay explain E0201`
 - Run native binary: `umay run <file.um>` (optimized: `umay build -O3 <file.um>`)
@@ -46,8 +46,8 @@ while let Option::Some(next) = next_item(&mut cursor) {
 let r = handle(Option::None)
 let ok = classify(Result::Ok(7i64))
 
-// Compile-time JSON, Default & PartialEq derives
-#[derive(Json, Default, PartialEq)]
+// Compile-time JSON, Default, PartialEq, Clone & Hash derives
+#[derive(Json, Default, PartialEq, Clone, Hash)]
 struct Item {
     name: Bytes,
     count: i64,
@@ -63,7 +63,7 @@ struct Item {
 - `invariant { ... }` works on `while`, `while let`, `loop`, and `for` (checked on entry for `while`/`loop` and at the top of every iteration).
 - Violations panic cleanly with `contract violation: ...` and integrate with `GinApp::dispatch_safe` / `Umin::dispatch_safe`.
 - Built-in prelude assertions: `assert(cond)`, `assert_msg(cond, msg)`, `assert_eq_i64(a, b)`, `assert_ne_i64(a, b)`, `assert_eq_bool(a, b)`, `assert_eq_str(a, b)`, `assert_eq_bytes(&a, &b)`.
-- Static contract warnings: `W0104` (constant-false contract) and `W0105` (compile-time constant argument violates callee `requires`).
+- Static contract warnings: `W0104` (constant-false contract) and `W0105` (compile-time constant/`const`/immutable `let` argument violates callee `requires`).
 - Full bidirectional `Option`/`Result` hinting across `let`, `return`, free calls, method calls, struct literal fields, assignment RHS, `if`/`else`, and `match` arms.
 
 ## 4. Common Diagnostics & Fast Fixes
