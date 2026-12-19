@@ -485,7 +485,8 @@ impl Parser {
                 let mut body = self.parse_block();
                 prepend_loop_invariants(&mut body, &invariants);
                 let span = start.to(body.span);
-                Expr { kind: ExprKind::Loop { body }, span }
+                let loop_expr = Expr { kind: ExprKind::Loop { body }, span };
+                wrap_with_entry_invariants(loop_expr, &invariants)
             }
             TokenKind::Keyword(Keyword::For) => {
                 self.advance();
@@ -865,7 +866,8 @@ impl Parser {
         let mut body = self.parse_block();
         prepend_loop_invariants(&mut body, &invariants);
         let span = start.to(body.span);
-        Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span }
+        let while_expr = Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span };
+        wrap_with_entry_invariants(while_expr, &invariants)
     }
 
     fn parse_if(&mut self) -> Expr {
@@ -1179,4 +1181,22 @@ fn prepend_loop_invariants(body: &mut Block, invariants: &[Block]) {
         .collect();
     prefix.extend(std::mem::take(&mut body.stmts));
     body.stmts = prefix;
+}
+
+/// Checks loop invariants once before entering `while` / `loop`, catching
+/// broken invariants even when a loop executes zero iterations.
+fn wrap_with_entry_invariants(loop_expr: Expr, invariants: &[Block]) -> Expr {
+    if invariants.is_empty() {
+        return loop_expr;
+    }
+    let span = loop_expr.span;
+    let stmts: Vec<Stmt> = invariants
+        .iter()
+        .cloned()
+        .map(|b| super::items::contract_check_stmt(b, "contract violation: loop invariant failed".into()))
+        .collect();
+    Expr {
+        kind: ExprKind::Block(Block { stmts, tail: Some(Box::new(loop_expr)), span }),
+        span,
+    }
 }

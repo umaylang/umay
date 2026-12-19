@@ -126,7 +126,7 @@ fn divide(a, b: i64) -> i64
 - Violations panic with `contract violation: requires/ensures failed in \`<fn>\`` and are caught by `GinApp::dispatch_safe`.
 - Zero overhead when omitted; 100% v1/v2 backward compatible.
 
-Loop `invariant { ... }` clauses work on `while`, `while let`, `loop`, and `for` (contextual keyword, checked at the start of every iteration):
+Loop `invariant { ... }` clauses work on `while`, `while let`, `loop`, and `for` (contextual keyword, checked on entry for `while`/`loop` and at the start of every iteration for all loops):
 
 ```umay
 while i < 5i64
@@ -136,7 +136,7 @@ while i < 5i64
 }
 ```
 
-Bidirectional expected-type hinting also applies to both free-function calls (`f(Option::None)`) and method calls (`store.set_opt(Option::None)`).
+Bidirectional expected-type hinting applies to free-function calls (`f(Option::None)`), method calls (`store.set_opt(Option::None)`), `return Option::None`, and struct literal fields (`User { nickname: Option::None }`).
 
 ## 10. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 

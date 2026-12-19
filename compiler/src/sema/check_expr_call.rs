@@ -1301,13 +1301,22 @@ impl FnChecker<'_, '_> {
         let mut inits = Vec::new();
         let mut provided: Vec<String> = Vec::new();
         for f in fields {
+            let field_hint = info
+                .fields
+                .iter()
+                .find(|sf| sf.name == f.name)
+                .map(|sf| self.cx.cx.substitute(sf.ty, &inferred))
+                .filter(|t| !self.cx.cx.is_error(*t));
             // `{ x }` is shorthand for `{ x: x }`.
             let value = match &f.value {
-                Some(v) => self.check_expr(v),
-                None => self.check_expr(&ast::Expr {
-                    kind: ast::ExprKind::Ident(f.name.clone()),
-                    span: f.name_span,
-                }),
+                Some(v) => self.check_expr_hinted(v, field_hint),
+                None => self.check_expr_hinted(
+                    &ast::Expr {
+                        kind: ast::ExprKind::Ident(f.name.clone()),
+                        span: f.name_span,
+                    },
+                    field_hint,
+                ),
             };
             let Some(field) = info.fields.iter().find(|sf| sf.name == f.name).cloned() else {
                 let candidates: Vec<&str> = info.fields.iter().map(|sf| sf.name.as_str()).collect();
