@@ -306,7 +306,7 @@ impl<'a> Checker<'a> {
         else {
             return true;
         };
-        if is_pub || owner == &self.module_prefix {
+        if is_pub || owner.is_none() || owner == &self.module_prefix {
             return true;
         }
         let owner = owner.clone().unwrap_or_default();
