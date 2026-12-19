@@ -12,3 +12,13 @@ const UMAY_F_SETFL: i32 = 4
 const UMAY_O_NONBLOCK: i32 = 4
 const UMAY_EAGAIN: i32 = 35
 const UMAY_EWOULDBLOCK: i32 = 35
+
+// `epoll` is Linux-only; `serve_epoll` falls back to `serve_poll` on macOS.
+fn umay_epoll_event_stride() -> usize = 12usize
+fn umay_epoll_create() -> i32 = -1
+fn umay_epoll_add(_epfd: i32, _fd: isize, _tag: u64) -> bool = false
+fn umay_epoll_del(_epfd: i32, _fd: isize) -> bool = false
+fn umay_epoll_wait(_epfd: i32, _events: *mut u8, _maxevents: i32, _timeout_ms: i32) -> i32 = -1
+fn umay_epoll_close(_epfd: i32) {}
+fn umay_epoll_event_events(_events: *const u8, _idx: usize) -> u32 = 0u32
+fn umay_epoll_event_data(_events: *const u8, _idx: usize) -> u64 = 0u64

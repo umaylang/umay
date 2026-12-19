@@ -32,3 +32,16 @@ fn umay_ops_is_wouldblock() -> bool {
 fn umay_ops_poll_fds(_fds: *mut u8, _nfds: usize, _timeout_ms: i32) -> i32 {
     return -1
 }
+
+fn umay_ops_setjmp(_env: *mut u8) -> i32 = 0
+fn umay_ops_panic_arm(_env: *mut u8) {}
+fn umay_ops_panic_disarm() {}
+
+fn umay_epoll_event_stride() -> usize = 12usize
+fn umay_epoll_create() -> i32 = -1
+fn umay_epoll_add(_epfd: i32, _fd: isize, _tag: u64) -> bool = false
+fn umay_epoll_del(_epfd: i32, _fd: isize) -> bool = false
+fn umay_epoll_wait(_epfd: i32, _events: *mut u8, _maxevents: i32, _timeout_ms: i32) -> i32 = -1
+fn umay_epoll_close(_epfd: i32) {}
+fn umay_epoll_event_events(_events: *const u8, _idx: usize) -> u32 = 0u32
+fn umay_epoll_event_data(_events: *const u8, _idx: usize) -> u64 = 0u64

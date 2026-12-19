@@ -156,6 +156,18 @@ fn socket_set_nodelay(s: &Socket) -> bool {
     return umay_net_set_nodelay(s.fd)
 }
 
+// Opens a TCP client socket to an IPv4 address (e.g. `"127.0.0.1"`) and port.
+fn tcp_connect(ip: &str, port: u16) -> Socket {
+    if !umay_platform_net_start() {
+        return closed_socket()
+    }
+    let fd = umay_net_connect(ip as *const u8, port)
+    if (fd as i32) < 0 {
+        return closed_socket()
+    }
+    return Socket { fd: fd }
+}
+
 // Closes the socket. Doing it twice is harmless.
 //
 // Taking a reference rather than the socket keeps a caller free to close after

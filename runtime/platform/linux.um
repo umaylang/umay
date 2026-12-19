@@ -25,6 +25,9 @@ extern fn "exit" umay_c_exit(code: i32) -> ()
 extern fn "lseek" umay_c_lseek(fd: i32, offset: i64, whence: i32) -> i64
 // `getenv(name)` returns the value of an environment variable, or 0.
 extern fn "getenv" umay_c_getenv(name: *const u8) -> *const u8
+extern fn "setenv" umay_c_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32
+extern fn "unsetenv" umay_c_unsetenv(name: *const u8) -> i32
+extern fn "_longjmp" umay_c_longjmp(env: *mut u8, val: i32) -> ()
 // `pipe(fds)` creates a pipe and writes two *descriptors* into `fds`, four bytes
 // each. `umay_c_pipe` below widens them.
 extern fn "pipe" umay_posix_pipe(fds: *mut u8) -> i32

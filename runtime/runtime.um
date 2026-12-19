@@ -356,12 +356,28 @@ fn narrow_digit(d: i64) -> u8 {
 
 // --- failures ---------------------------------------------------------------
 
-// Prints a message to standard error and terminates the process.
-//
-// A failure cannot return: the program is in a state its checker did not prove
-// reachable, so continuing would mean running with a broken invariant.
+// Prints a message to standard error and either unwinds to an active
+// `UMAY_PANIC_ENV` recovery buffer or terminates the process with status 101.
 pub fn umay_fail(message: *const u8) {
     umay_eprintln(message)
+    let env_text = umay_c_getenv("UMAY_PANIC_ENV" as *const u8)
+    if unsafe { env_text as usize } != 0usize {
+        let mut addr: usize = 0usize
+        let mut i: usize = 0usize
+        let mut any = false
+        while true {
+            let ch = unsafe { umay_read_byte((env_text as usize + i) as *const u8) }
+            if ch < 48u8 || ch > 57u8 {
+                break
+            }
+            addr = addr * 10usize + ((ch - 48u8) as usize)
+            any = true
+            i = i + 1usize
+        }
+        if any && addr != 0usize {
+            umay_c_longjmp(unsafe { addr as *mut u8 }, 1)
+        }
+    }
     umay_c_exit(101)
 }
 

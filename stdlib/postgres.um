@@ -1,0 +1,232 @@
+// Pure-UMAY PostgreSQL v3 wire-protocol client built on `stdlib/net.um`.
+//
+// Zero external dependencies; speaks PostgreSQL frontend/backend v3.0:
+// - StartupMessage (protocol 3.0 = 196608)
+// - AuthenticationOk (0) / AuthenticationCleartextPassword (3)
+// - Simple Query (`'Q'`) returning raw backend response frames
+// - Terminate (`'X'`)
+
+struct PgClient {
+    sock: Socket,
+}
+
+fn pg_write_be32(buf: *mut u8, off: usize, val: u32) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, (val >> 24u32) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, (val >> 16u32) as u8)
+        write_byte((buf as usize + off + 2usize) as *mut u8, (val >> 8u32) as u8)
+        write_byte((buf as usize + off + 3usize) as *mut u8, val as u8)
+    }
+}
+
+fn pg_read_be32(buf: *const u8, off: usize) -> u32 {
+    let b0 = unsafe { read_byte((buf as usize + off) as *const u8) } as u32
+    let b1 = unsafe { read_byte((buf as usize + off + 1usize) as *const u8) } as u32
+    let b2 = unsafe { read_byte((buf as usize + off + 2usize) as *const u8) } as u32
+    let b3 = unsafe { read_byte((buf as usize + off + 3usize) as *const u8) } as u32
+    return (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+fn pg_put_cstr(buf: *mut u8, at: usize, text: Bytes) -> usize {
+    if text.len > 0usize {
+        unsafe { copy_bytes(text.data as *mut u8, (buf as usize + at) as *mut u8, text.len) }
+    }
+    unsafe { write_byte((buf as usize + at + text.len) as *mut u8, 0u8) }
+    return at + text.len + 1usize
+}
+
+fn pg_read_exact(sock: &Socket, dst: *mut u8, count: usize) -> bool {
+    let mut got: usize = 0usize
+    while got < count {
+        let n = socket_read(sock, unsafe { (dst as usize + got) as *mut u8 }, count - got)
+        if n <= 0i64 {
+            return false
+        }
+        got = got + (n as usize)
+    }
+    return true
+}
+
+impl PgClient {
+    fn connect(ip: &str, port: u16, user, database: &str) -> Option<PgClient> {
+        let sock = tcp_connect(ip, port)
+        if socket_is_closed(&sock) {
+            return Option::None
+        }
+        let _ = socket_set_nodelay(&sock)
+        let ub = Bytes::from_str(user)
+        let db = Bytes::from_str(database)
+        let buf = alloc(64usize + ub.len + db.len)
+        pg_write_be32(buf, 4usize, 196608u32)
+        let mut n: usize = 8usize
+        n = pg_put_cstr(buf, n, Bytes::from_str("user"))
+        n = pg_put_cstr(buf, n, ub)
+        n = pg_put_cstr(buf, n, Bytes::from_str("database"))
+        n = pg_put_cstr(buf, n, db)
+        unsafe { write_byte((buf as usize + n) as *mut u8, 0u8) }
+        n = n + 1usize
+        pg_write_be32(buf, 0usize, n as u32)
+        let sent = socket_write_all(&sock, buf as *const u8, n)
+        dealloc(buf)
+        if !sent {
+            socket_close(&sock)
+            return Option::None
+        }
+
+        // Wait for AuthenticationOk ('R', code 0) and ReadyForQuery ('Z').
+        let hdr = alloc(5usize)
+        let mut authed = false
+        while true {
+            if !pg_read_exact(&sock, hdr, 5usize) {
+                dealloc(hdr)
+                socket_close(&sock)
+                return Option::None
+            }
+            let kind = unsafe { read_byte(hdr as *const u8) }
+            let msg_len = pg_read_be32(hdr as *const u8, 1usize) as usize
+            if msg_len < 4usize {
+                dealloc(hdr)
+                socket_close(&sock)
+                return Option::None
+            }
+            let body_len = msg_len - 4usize
+            let body = alloc(body_len + 1usize)
+            if body_len > 0usize && !pg_read_exact(&sock, body, body_len) {
+                dealloc(body)
+                dealloc(hdr)
+                socket_close(&sock)
+                return Option::None
+            }
+            if kind == 'R' as u8 {
+                if body_len >= 4usize && pg_read_be32(body as *const u8, 0usize) == 0u32 {
+                    authed = true
+                } else {
+                    dealloc(body)
+                    dealloc(hdr)
+                    socket_close(&sock)
+                    return Option::None
+                }
+            } else if kind == 'E' as u8 {
+                dealloc(body)
+                dealloc(hdr)
+                socket_close(&sock)
+                return Option::None
+            } else if kind == 'Z' as u8 {
+                dealloc(body)
+                break
+            }
+            dealloc(body)
+        }
+        dealloc(hdr)
+        if !authed {
+            socket_close(&sock)
+            return Option::None
+        }
+        return Option::Some(PgClient { sock })
+    }
+
+    // Executes a simple SQL query (`'Q'`) and returns `true` if no `'E'` error arrived.
+    fn exec(&self, sql: &str) -> bool {
+        let sb = Bytes::from_str(sql)
+        let total = 5usize + sb.len + 1usize
+        let buf = alloc(total)
+        unsafe { write_byte(buf, 'Q' as u8) }
+        pg_write_be32(buf, 1usize, (sb.len + 5usize) as u32)
+        let _ = pg_put_cstr(buf, 5usize, sb)
+        let sent = socket_write_all(&self.sock, buf as *const u8, total)
+        dealloc(buf)
+        if !sent {
+            return false
+        }
+        let hdr = alloc(5usize)
+        let mut ok = true
+        while true {
+            if !pg_read_exact(&self.sock, hdr, 5usize) {
+                dealloc(hdr)
+                return false
+            }
+            let kind = unsafe { read_byte(hdr as *const u8) }
+            let msg_len = pg_read_be32(hdr as *const u8, 1usize) as usize
+            if msg_len < 4usize {
+                dealloc(hdr)
+                return false
+            }
+            let body_len = msg_len - 4usize
+            let body = alloc(body_len + 1usize)
+            if body_len > 0usize && !pg_read_exact(&self.sock, body, body_len) {
+                dealloc(body)
+                dealloc(hdr)
+                return false
+            }
+            if kind == 'E' as u8 {
+                ok = false
+            } else if kind == 'Z' as u8 {
+                dealloc(body)
+                break
+            }
+            dealloc(body)
+        }
+        dealloc(hdr)
+        return ok
+    }
+
+    // Executes a simple SQL query and returns the first `DataRow` payload (if any).
+    fn query_first_row(&self, sql: &str) -> Option<Bytes> {
+        let sb = Bytes::from_str(sql)
+        let total = 5usize + sb.len + 1usize
+        let buf = alloc(total)
+        unsafe { write_byte(buf, 'Q' as u8) }
+        pg_write_be32(buf, 1usize, (sb.len + 5usize) as u32)
+        let _ = pg_put_cstr(buf, 5usize, sb)
+        let sent = socket_write_all(&self.sock, buf as *const u8, total)
+        dealloc(buf)
+        if !sent {
+            return Option::None
+        }
+        let hdr = alloc(5usize)
+        let mut found = Bytes::from_str("")
+        let mut has_row = false
+        while true {
+            if !pg_read_exact(&self.sock, hdr, 5usize) {
+                dealloc(hdr)
+                return Option::None
+            }
+            let kind = unsafe { read_byte(hdr as *const u8) }
+            let msg_len = pg_read_be32(hdr as *const u8, 1usize) as usize
+            if msg_len < 4usize {
+                dealloc(hdr)
+                return Option::None
+            }
+            let body_len = msg_len - 4usize
+            let body = alloc(body_len + 1usize)
+            if body_len > 0usize && !pg_read_exact(&self.sock, body, body_len) {
+                dealloc(body)
+                dealloc(hdr)
+                return Option::None
+            }
+            if kind == 'D' as u8 && !has_row {
+                found = Bytes::view(body as *const u8, body_len)
+                has_row = true
+            } else if kind == 'Z' as u8 {
+                dealloc(body)
+                break
+            } else {
+                dealloc(body)
+            }
+        }
+        dealloc(hdr)
+        if has_row {
+            return Option::Some(found)
+        }
+        return Option::None
+    }
+
+    fn close(self) {
+        let term = alloc(5usize)
+        unsafe { write_byte(term, 'X' as u8) }
+        pg_write_be32(term, 1usize, 4u32)
+        let _ = socket_write_all(&self.sock, term as *const u8, 5usize)
+        dealloc(term)
+        socket_close(&self.sock)
+    }
+}

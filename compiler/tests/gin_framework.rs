@@ -120,3 +120,51 @@ fn main() -> i32 {
 "##;
     check_clean("gin_poll.um", src);
 }
+
+#[test]
+fn gin_epoll_and_panic_recovery_check_cleanly() {
+    let src = r##"
+fn ok(c: &mut GinContext) = c.json_ok(r#"{"ok":true}"#)
+fn boom(_c: &mut GinContext) {
+    panic("kaboom" as *const u8)
+}
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.get("/health", ok)
+    app.get("/boom", boom)
+    let req = parse_request(Bytes::from_str("GET /boom HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    let _ = app.dispatch_safe(req)
+    let rc = app.serve_epoll(0u16, 16usize)
+    app.release()
+    return rc
+}
+"##;
+    check_clean("gin_epoll.um", src);
+}
+
+#[test]
+fn redis_and_postgres_clients_check_cleanly() {
+    let src = r#"
+fn main() -> i32 {
+    let Option::Some(r) = RedisClient::connect("127.0.0.1", 6379u16) else {
+        return 1
+    }
+    let _ = r.ping()
+    let _ = r.set("k", "v")
+    let _ = r.get("k")
+    let _ = r.incr("n")
+    let _ = r.del("k")
+    r.close()
+
+    let Option::Some(pg) = PgClient::connect("127.0.0.1", 5432u16, "postgres", "postgres") else {
+        return 2
+    }
+    let _ = pg.exec("SELECT 1")
+    let _ = pg.query_first_row("SELECT 1")
+    pg.close()
+    return 0
+}
+"#;
+    check_clean("db_clients.um", src);
+}

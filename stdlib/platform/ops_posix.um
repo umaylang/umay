@@ -5,6 +5,9 @@
 
 extern fn "poll" umay_c_poll(fds: *mut u8, nfds: usize, timeout: i32) -> i32
 extern fn "fcntl" umay_c_fcntl(fd: isize, cmd: i32, arg: i32) -> i32
+extern fn "_setjmp" umay_ops_setjmp(env: *mut u8) -> i32
+extern fn "setenv" umay_ops_setenv(name: *const u8, value: *const u8, overwrite: i32) -> i32
+extern fn "unsetenv" umay_ops_unsetenv(name: *const u8) -> i32
 extern fn "sigemptyset" umay_c_sigemptyset(set: *mut u8) -> i32
 extern fn "sigaddset" umay_c_sigaddset(set: *mut u8, signum: i32) -> i32
 extern fn "sigismember" umay_c_sigismember(set: *const u8, signum: i32) -> i32
@@ -112,6 +115,21 @@ fn umay_ops_poll_fds(fds: *mut u8, nfds: usize, timeout_ms: i32) -> i32 {
         return 0
     }
     return rc
+}
+
+// Arms in-process panic recovery for the current stack frame's `jmp_buf`.
+fn umay_ops_panic_arm(env: *mut u8) {
+    let buf = alloc(32usize)
+    let addr = unsafe { env as usize }
+    let n = put_decimal(buf, 0usize, addr)
+    unsafe { write_byte((buf as usize + n) as *mut u8, 0u8) }
+    let _ = umay_ops_setenv("UMAY_PANIC_ENV" as *const u8, buf as *const u8, 1)
+    dealloc(buf)
+}
+
+// Clears the active in-process panic recovery buffer.
+fn umay_ops_panic_disarm() {
+    let _ = umay_ops_unsetenv("UMAY_PANIC_ENV" as *const u8)
 }
 
 // Consumes any pending SIGINT/SIGTERM so restoring the mask does not immediately

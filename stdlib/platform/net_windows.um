@@ -96,6 +96,10 @@ pub fn umay_net_close(fd: isize) -> i32 {
     return umay_win_closesocket(unsafe { fd as usize })
 }
 
+pub fn umay_net_connect(_ip: *const u8, _port: u16) -> isize {
+    return -1isize
+}
+
 // Sets how long a read on `fd` may block, in milliseconds.
 //
 // Winsock takes a `DWORD` of milliseconds here, not a `struct timeval`.

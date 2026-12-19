@@ -93,6 +93,11 @@ struct Item {
 ## 8. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 
 - `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.
+- `GinApp::serve_epoll(port, max_conns)` / `serve_epoll_default(port)`: Linux O(1) `epoll` event loop (automatically falls back to `serve_poll` on macOS/Windows).
+- `GinApp::dispatch_safe(req)`: in-process panic recovery (`_setjmp`/`_longjmp` via `UMAY_PANIC_ENV` on POSIX) that catches `panic(...)` and returns HTTP `500 {"error":"internal server error"}` without terminating the server.
 - Built-in middleware: `gin_mw_cors`, `gin_mw_security_headers`, `gin_mw_no_cache`, `gin_mw_request_id`, `gin_mw_body_limit_64k`.
 - `stdlib/ws.um`: pure UMAY RFC 6455 SHA-1 + Base64 handshake (`ws_accept_key`, `ws_upgrade_response`) and masked/unmasked frame encode/decode (`ws_decode_frame`, `ws_encode_text`).
+- `stdlib/redis.um`: pure UMAY RESP2 TCP client (`RedisClient::connect`, `ping`, `get`, `set`, `set_bytes`, `del`, `incr`, `close`).
+- `stdlib/postgres.um`: pure UMAY PostgreSQL v3 wire-protocol client (`PgClient::connect`, `exec`, `query_first_row`, `close`).
+- `stdlib/tls.um`: opt-in OpenSSL TLS 1.2/1.3 wrapper (`TlsServer`, `TlsConn`; link with `-lssl -lcrypto`).
 

@@ -20,6 +20,37 @@ extern fn "read" umay_net_read(fd: isize, buf: *mut u8, count: usize) -> i64
 extern fn "write" umay_net_write(fd: isize, buf: *const u8, count: usize) -> i64
 extern fn "close" umay_net_close(fd: isize) -> i32
 extern fn "setsockopt" umay_c_setsockopt(fd: isize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32
+extern fn "connect" umay_c_connect(fd: isize, addr: *const u8, len: i32) -> i32
+extern fn "inet_pton" umay_c_inet_pton(af: i32, src: *const u8, dst: *mut u8) -> i32
+
+// Opens a TCP connection to an IPv4 dotted-quad address (`"127.0.0.1"`) and port.
+fn umay_net_connect(ip: *const u8, port: u16) -> isize {
+    let fd = umay_net_socket(2, 1, 0)
+    if fd < 0isize {
+        return -1isize
+    }
+    let addr = alloc(16usize)
+    let mut z: usize = 0usize
+    while z < 16usize {
+        unsafe { write_byte((addr as usize + z) as *mut u8, 0u8) }
+        z = z + 1usize
+    }
+    write_u16(addr, 2u16)
+    write_u16(unsafe { (addr as usize + 2usize) as *mut u8 }, (port / 256u16) + (port % 256u16) * 256u16)
+    let ok_ip = umay_c_inet_pton(2, ip, unsafe { (addr as usize + 4usize) as *mut u8 })
+    if ok_ip != 1 {
+        dealloc(addr)
+        let _ = umay_net_close(fd)
+        return -1isize
+    }
+    let rc = umay_c_connect(fd, addr as *const u8, 16)
+    dealloc(addr)
+    if rc != 0 {
+        let _ = umay_net_close(fd)
+        return -1isize
+    }
+    return fd
+}
 
 // Enables SO_REUSEADDR so a restarted server can rebind while old connections
 // sit in TIME_WAIT.

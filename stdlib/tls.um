@@ -1,0 +1,77 @@
+// Opt-in OpenSSL TLS 1.2/1.3 wrapper for HTTPS servers and TLS clients.
+//
+// Deliberately NOT compiled into `PORTABLE_PRELUDE` so non-TLS programs keep
+// zero external library dependencies. Link with `-lssl -lcrypto` when using.
+
+extern fn "TLS_server_method" umay_ssl_server_method() -> *const u8
+extern fn "TLS_client_method" umay_ssl_client_method() -> *const u8
+extern fn "SSL_CTX_new" umay_ssl_ctx_new(method: *const u8) -> *mut u8
+extern fn "SSL_CTX_free" umay_ssl_ctx_free(ctx: *mut u8)
+extern fn "SSL_CTX_use_certificate_file" umay_ssl_use_cert(ctx: *mut u8, path: *const u8, kind: i32) -> i32
+extern fn "SSL_CTX_use_PrivateKey_file" umay_ssl_use_key(ctx: *mut u8, path: *const u8, kind: i32) -> i32
+extern fn "SSL_new" umay_ssl_new(ctx: *mut u8) -> *mut u8
+extern fn "SSL_set_fd" umay_ssl_set_fd(ssl: *mut u8, fd: i32) -> i32
+extern fn "SSL_accept" umay_ssl_accept(ssl: *mut u8) -> i32
+extern fn "SSL_connect" umay_ssl_connect(ssl: *mut u8) -> i32
+extern fn "SSL_read" umay_ssl_read(ssl: *mut u8, buf: *mut u8, num: i32) -> i32
+extern fn "SSL_write" umay_ssl_write(ssl: *mut u8, buf: *const u8, num: i32) -> i32
+extern fn "SSL_shutdown" umay_ssl_shutdown(ssl: *mut u8) -> i32
+extern fn "SSL_free" umay_ssl_free(ssl: *mut u8)
+
+const SSL_FILETYPE_PEM: i32 = 1
+
+struct TlsServer {
+    ctx: *mut u8,
+}
+
+struct TlsConn {
+    ssl: *mut u8,
+}
+
+impl TlsServer {
+    fn from_pem(cert_path, key_path: &str) -> Option<TlsServer> {
+        let method = umay_ssl_server_method()
+        let ctx = umay_ssl_ctx_new(method)
+        if unsafe { ctx as usize } == 0usize {
+            return Option::None
+        }
+        if umay_ssl_use_cert(ctx, cert_path as *const u8, SSL_FILETYPE_PEM) != 1 {
+            umay_ssl_ctx_free(ctx)
+            return Option::None
+        }
+        if umay_ssl_use_key(ctx, key_path as *const u8, SSL_FILETYPE_PEM) != 1 {
+            umay_ssl_ctx_free(ctx)
+            return Option::None
+        }
+        return Option::Some(TlsServer { ctx })
+    }
+
+    fn accept(&self, sock: &Socket) -> Option<TlsConn> {
+        let ssl = umay_ssl_new(self.ctx)
+        if unsafe { ssl as usize } == 0usize {
+            return Option::None
+        }
+        if umay_ssl_set_fd(ssl, sock.fd as i32) != 1 || umay_ssl_accept(ssl) != 1 {
+            umay_ssl_free(ssl)
+            return Option::None
+        }
+        return Option::Some(TlsConn { ssl })
+    }
+
+    fn close(self) {
+        if unsafe { self.ctx as usize } != 0usize {
+            umay_ssl_ctx_free(self.ctx)
+        }
+    }
+}
+
+impl TlsConn {
+    fn read(&self, buf: *mut u8, cap: usize) -> i32 = umay_ssl_read(self.ssl, buf, cap as i32)
+
+    fn write(&self, buf: *const u8, len: usize) -> i32 = umay_ssl_write(self.ssl, buf, len as i32)
+
+    fn close(self) {
+        let _ = umay_ssl_shutdown(self.ssl)
+        umay_ssl_free(self.ssl)
+    }
+}

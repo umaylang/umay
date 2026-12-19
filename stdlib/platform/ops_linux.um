@@ -12,3 +12,55 @@ const UMAY_F_SETFL: i32 = 4
 const UMAY_O_NONBLOCK: i32 = 2048
 const UMAY_EAGAIN: i32 = 11
 const UMAY_EWOULDBLOCK: i32 = 11
+
+// Linux `epoll` bindings and packed `struct epoll_event` (12 bytes on x86_64:
+// `events: u32` at offset 0, `data: u64` at offset 4).
+extern fn "epoll_create1" umay_c_epoll_create1(flags: i32) -> i32
+extern fn "epoll_ctl" umay_c_epoll_ctl(epfd: i32, op: i32, fd: isize, event: *mut u8) -> i32
+extern fn "epoll_wait" umay_c_epoll_wait(epfd: i32, events: *mut u8, maxevents: i32, timeout_ms: i32) -> i32
+extern fn "close" umay_c_epoll_close(fd: i32) -> i32
+
+const UMAY_EPOLL_CTL_ADD: i32 = 1
+const UMAY_EPOLL_CTL_DEL: i32 = 2
+const UMAY_EPOLLIN: u32 = 1u32
+const UMAY_EPOLLERR: u32 = 8u32
+const UMAY_EPOLLHUP: u32 = 16u32
+
+fn umay_epoll_event_stride() -> usize = 12usize
+
+fn umay_epoll_create() -> i32 = umay_c_epoll_create1(0)
+
+fn umay_epoll_add(epfd: i32, fd: isize, tag: u64) -> bool {
+    let ev = alloc(16usize)
+    write_u32(ev, UMAY_EPOLLIN)
+    write_i64(unsafe { (ev as usize + 4usize) as *mut u8 }, tag as i64)
+    let rc = umay_c_epoll_ctl(epfd, UMAY_EPOLL_CTL_ADD, fd, ev)
+    dealloc(ev)
+    return rc == 0
+}
+
+fn umay_epoll_del(epfd: i32, fd: isize) -> bool {
+    return umay_c_epoll_ctl(epfd, UMAY_EPOLL_CTL_DEL, fd, unsafe { 0 as *mut u8 }) == 0
+}
+
+fn umay_epoll_wait(epfd: i32, events: *mut u8, maxevents: i32, timeout_ms: i32) -> i32 {
+    let rc = umay_c_epoll_wait(epfd, events, maxevents, timeout_ms)
+    if rc < 0 && last_error() == UMAY_EINTR {
+        return 0
+    }
+    return rc
+}
+
+fn umay_epoll_close(epfd: i32) {
+    if epfd >= 0 {
+        let _ = umay_c_epoll_close(epfd)
+    }
+}
+
+fn umay_epoll_event_events(events: *const u8, idx: usize) -> u32 {
+    return read_u32(unsafe { (events as usize + idx * 12usize) as *const u8 })
+}
+
+fn umay_epoll_event_data(events: *const u8, idx: usize) -> u64 {
+    return read_i64(unsafe { (events as usize + idx * 12usize + 4usize) as *const u8 }) as u64
+}

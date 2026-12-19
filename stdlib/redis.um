@@ -1,0 +1,175 @@
+// Pure-UMAY Redis RESP2 client built on `stdlib/net.um`.
+//
+// Zero external dependencies; speaks standard RESP2 over TCP.
+
+struct RedisClient {
+    sock: Socket,
+}
+
+fn redis_append_bytes(buf: *mut u8, at: usize, src: Bytes) -> usize {
+    if src.len > 0usize {
+        unsafe { copy_bytes(src.data as *mut u8, (buf as usize + at) as *mut u8, src.len) }
+    }
+    return at + src.len
+}
+
+fn redis_append_bulk(buf: *mut u8, at: usize, item: Bytes) -> usize {
+    let mut n = put_text(buf, at, Bytes::from_str("$"))
+    n = put_decimal(buf, n, item.len)
+    n = put_text(buf, n, Bytes::from_str("\r\n"))
+    n = redis_append_bytes(buf, n, item)
+    n = put_text(buf, n, Bytes::from_str("\r\n"))
+    return n
+}
+
+fn redis_parse_i64(view: Bytes) -> Option<i64> {
+    if view.len == 0usize {
+        return Option::None
+    }
+    let mut neg = false
+    let mut i: usize = 0usize
+    if view.get(0usize) == '-' as u8 {
+        neg = true
+        i = 1usize
+    }
+    if i >= view.len {
+        return Option::None
+    }
+    let mut n: i64 = 0i64
+    while i < view.len {
+        let ch = view.get(i)
+        if ch < 48u8 || ch > 57u8 {
+            return Option::None
+        }
+        n = n * 10i64 + ((ch - 48u8) as i64)
+        i = i + 1usize
+    }
+    if neg {
+        return Option::Some(-n)
+    }
+    return Option::Some(n)
+}
+
+impl RedisClient {
+    fn connect(ip: &str, port: u16) -> Option<RedisClient> {
+        let sock = tcp_connect(ip, port)
+        if socket_is_closed(&sock) {
+            return Option::None
+        }
+        let _ = socket_set_nodelay(&sock)
+        return Option::Some(RedisClient { sock })
+    }
+
+    fn close(self) {
+        socket_close(&self.sock)
+    }
+
+    fn send_and_read(&self, req: *const u8, req_len: usize) -> Option<Bytes> {
+        if !socket_write_all(&self.sock, req, req_len) {
+            return Option::None
+        }
+        let buf = alloc(65536usize)
+        let got = socket_read(&self.sock, buf, 65536usize)
+        if got <= 0i64 {
+            dealloc(buf)
+            return Option::None
+        }
+        return Option::Some(Bytes::view(buf as *const u8, got as usize))
+    }
+
+    fn ping(&self) -> bool {
+        let req = "*1\r\n$4\r\nPING\r\n" as *const u8
+        let Option::Some(res) = self.send_and_read(req, 14usize) else {
+            return false
+        }
+        return res.starts_with_str("+PONG")
+    }
+
+    fn set_bytes(&self, key, value: Bytes) -> bool {
+        let buf = alloc(64usize + key.len + value.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*3\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("SET"))
+        n = redis_append_bulk(buf, n, key)
+        n = redis_append_bulk(buf, n, value)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return false
+        }
+        return res.starts_with_str("+OK")
+    }
+
+    fn set(&self, key, value: &str) -> bool =
+        self.set_bytes(Bytes::from_str(key), Bytes::from_str(value))
+
+    fn get(&self, key: &str) -> Option<Bytes> {
+        let kb = Bytes::from_str(key)
+        let buf = alloc(48usize + kb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*2\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("GET"))
+        n = redis_append_bulk(buf, n, kb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return Option::None
+        }
+        if res.len < 4usize || res.get(0usize) != '$' as u8 {
+            return Option::None
+        }
+        let Option::Some(crlf) = res.end_of_line(1usize) else {
+            return Option::None
+        }
+        let Option::Some(blen) = redis_parse_i64(res.range(1usize, crlf)) else {
+            return Option::None
+        }
+        if blen < 0i64 {
+            return Option::None
+        }
+        let start = crlf + 2usize
+        let end = start + (blen as usize)
+        if end > res.len {
+            return Option::None
+        }
+        return Option::Some(res.range(start, end))
+    }
+
+    fn del(&self, key: &str) -> i64 {
+        let kb = Bytes::from_str(key)
+        let buf = alloc(48usize + kb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*2\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("DEL"))
+        n = redis_append_bulk(buf, n, kb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return -1i64
+        }
+        if res.len < 3usize || res.get(0usize) != ':' as u8 {
+            return -1i64
+        }
+        let Option::Some(crlf) = res.end_of_line(1usize) else {
+            return -1i64
+        }
+        return redis_parse_i64(res.range(1usize, crlf)).unwrap_or(-1i64)
+    }
+
+    fn incr(&self, key: &str) -> Option<i64> {
+        let kb = Bytes::from_str(key)
+        let buf = alloc(48usize + kb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*2\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("INCR"))
+        n = redis_append_bulk(buf, n, kb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return Option::None
+        }
+        if res.len < 3usize || res.get(0usize) != ':' as u8 {
+            return Option::None
+        }
+        let Option::Some(crlf) = res.end_of_line(1usize) else {
+            return Option::None
+        }
+        return redis_parse_i64(res.range(1usize, crlf))
+    }
+}

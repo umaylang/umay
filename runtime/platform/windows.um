@@ -51,6 +51,18 @@ extern fn "_exit" umay_c_exit(code: i32) -> ()
 // `getenv` is in the CRT under the same name.
 extern fn "getenv" umay_c_getenv(name: *const u8) -> *const u8
 
+fn umay_c_setenv(_name: *const u8, _value: *const u8, _overwrite: i32) -> i32 {
+    return -1
+}
+
+fn umay_c_unsetenv(_name: *const u8) -> i32 {
+    return -1
+}
+
+fn umay_c_longjmp(_env: *mut u8, _val: i32) {
+    umay_c_exit(101)
+}
+
 // The CRT's errno accessor.
 extern fn "_errno" umay_c_errno() -> *mut i32
 
