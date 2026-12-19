@@ -73,6 +73,8 @@ const PORTABLE_PRELUDE: &str = concat!(
     "\n",
     include_str!("../../stdlib/server_config.um"),
     "\n",
+    include_str!("../../stdlib/gin.um"),
+    "\n",
     // The call traits live before the thread layer: a program's bounds name
     // them, and the compiler synthesizes `impl`s against them for closures.
     include_str!("../../stdlib/fn.um"),

@@ -1,0 +1,486 @@
+// Gin-style HTTP web framework built directly on `stdlib/http.um`.
+//
+// Gives UMAY a single, predictable API for APIs and web services:
+// - `Context`: request accessors, JSON/HTML/text responses, headers, abort.
+// - `GinApp`: dynamic routes, HTTP method helpers, route groups, middleware
+//   chains, in-memory `handle_raw` for fast tests, and TCP `serve` with
+//   graceful shutdown and keep-alive.
+// - Built-in middleware: `gin_mw_cors`, `gin_mw_security_headers`,
+//   `gin_mw_no_cache`.
+
+struct GinContext {
+    req: Request,
+    res: Response,
+    aborted: bool,
+}
+
+impl GinContext {
+    fn new(req: Request) -> GinContext =
+        GinContext { req, res: Response::new(200), aborted: false }
+
+    fn method(&self) -> Bytes = self.req.method()
+
+    fn path(&self) -> Bytes = self.req.path()
+
+    fn method_is(&self, name: &str) -> bool {
+        let want = Bytes::from_str(name)
+        return self.req.method().equals(&want)
+    }
+
+    fn path_is(&self, target: &str) -> bool {
+        let want = Bytes::from_str(target)
+        return self.req.path().equals(&want)
+    }
+
+    fn param(&self, name: &str) -> Bytes = self.req.param(name)
+
+    fn query(&self, name: &str) -> Option<Bytes> = self.req.query_param(name)
+
+    fn header(&self, name: &str) -> Option<Bytes> = self.req.header(name)
+
+    fn form(&self, name: &str) -> Option<Bytes> = self.req.form(name)
+
+    fn body(&self) -> Bytes = self.req.body()
+
+    fn json_field(&self, key: &str) -> Json {
+        let b = self.req.body()
+        return json_field(&b, key)
+    }
+
+    fn status(&mut self, code: i32) {
+        self.res = Response {
+            status: code,
+            content_type: self.res.content_type,
+            headers: self.res.headers,
+            body: self.res.body,
+        }
+    }
+
+    fn set_header(&mut self, name: &str, value: Bytes) {
+        self.res = self.res.with_header(name, value)
+    }
+
+    fn set_header_str(&mut self, name, value: &str) {
+        self.res = self.res.with_header(name, Bytes::from_str(value))
+    }
+
+    fn text(&mut self, status: i32, body: &str) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str("text/plain; charset=utf-8"),
+            headers: self.res.headers,
+            body: Bytes::from_str(body),
+        }
+    }
+
+    fn text_bytes(&mut self, status: i32, body: Bytes) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str("text/plain; charset=utf-8"),
+            headers: self.res.headers,
+            body,
+        }
+    }
+
+    fn html(&mut self, status: i32, body: &str) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str("text/html; charset=utf-8"),
+            headers: self.res.headers,
+            body: Bytes::from_str(body),
+        }
+    }
+
+    fn html_bytes(&mut self, status: i32, body: Bytes) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str("text/html; charset=utf-8"),
+            headers: self.res.headers,
+            body,
+        }
+    }
+
+    fn json(&mut self, status: i32, body: Bytes) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str("application/json; charset=utf-8"),
+            headers: self.res.headers,
+            body,
+        }
+    }
+
+    fn json_str(&mut self, status: i32, body: &str) {
+        self.json(status, Bytes::from_str(body))
+    }
+
+    fn json_ok(&mut self, body: &str) {
+        self.json_str(200, body)
+    }
+
+    fn json_error(&mut self, status: i32, message: &str) {
+        let j = JsonOut::new()
+            .begin_object()
+            .key("error")
+            .string(Bytes::from_str(message))
+            .end_object()
+        self.json(status, j.bytes())
+    }
+
+    fn redirect(&mut self, status: i32, location: &str) {
+        self.status(status)
+        self.set_header_str("Location", location)
+    }
+
+    fn abort(&mut self) {
+        self.aborted = true
+    }
+
+    fn abort_with_status(&mut self, status: i32) {
+        self.status(status)
+        self.aborted = true
+    }
+
+    fn abort_with_json(&mut self, status: i32, message: &str) {
+        self.json_error(status, message)
+        self.aborted = true
+    }
+
+    fn is_aborted(&self) -> bool = self.aborted
+}
+
+// Built-in middleware: permissive CORS headers for API development.
+fn gin_mw_cors(c: &mut GinContext) {
+    c.set_header_str("Access-Control-Allow-Origin", "*")
+    c.set_header_str("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+    c.set_header_str("Access-Control-Allow-Headers", "Content-Type, Authorization")
+}
+
+// Built-in middleware: conservative browser security headers.
+fn gin_mw_security_headers(c: &mut GinContext) {
+    c.set_header_str("X-Content-Type-Options", "nosniff")
+    c.set_header_str("X-Frame-Options", "DENY")
+    c.set_header_str("Referrer-Policy", "no-referrer")
+}
+
+// Built-in middleware: disables HTTP caching for dynamic API responses.
+fn gin_mw_no_cache(c: &mut GinContext) {
+    c.set_header_str("Cache-Control", "no-store")
+}
+
+struct GinRoute {
+    method: Bytes,
+    pattern: Bytes,
+    handler: *const u8,
+}
+
+// Joins a route group prefix (e.g. `"/api/v1"`) and path (e.g. `"/users/:id"`)
+// with exactly one `/` separator.
+fn gin_join_path(prefix, path: &str) -> Bytes {
+    let p = Bytes::from_str(prefix)
+    let q = Bytes::from_str(path)
+    if p.len == 0usize {
+        return q
+    }
+    if q.len == 0usize {
+        return p
+    }
+    let mut p_len = p.len
+    while p_len > 0usize && p.get(p_len - 1usize) == '/' as u8 {
+        p_len = p_len - 1usize
+    }
+    let mut q_start: usize = 0usize
+    while q_start < q.len && q.get(q_start) == '/' as u8 {
+        q_start = q_start + 1usize
+    }
+    let tail_len = q.len - q_start
+    let total = p_len + 1usize + tail_len
+    let buf = alloc(total + 1usize)
+    unsafe {
+        copy_bytes(p.data as *mut u8, buf, p_len)
+        write_byte((buf as usize + p_len) as *mut u8, '/' as u8)
+        if tail_len > 0usize {
+            copy_bytes((q.data as usize + q_start) as *mut u8, (buf as usize + p_len + 1usize) as *mut u8, tail_len)
+        }
+        write_byte((buf as usize + total) as *mut u8, 0u8)
+    }
+    return Bytes::view(buf as *const u8, total)
+}
+
+struct GinApp {
+    routes: *mut u8,
+    route_len: usize,
+    route_cap: usize,
+    middlewares: *mut u8,
+    mw_len: usize,
+    mw_cap: usize,
+}
+
+impl GinApp {
+    fn new() -> GinApp = GinApp {
+        routes: unsafe { 0 as *mut u8 },
+        route_len: 0usize,
+        route_cap: 0usize,
+        middlewares: unsafe { 0 as *mut u8 },
+        mw_len: 0usize,
+        mw_cap: 0usize,
+    }
+
+    fn release(self) {
+        if self.route_cap > 0usize {
+            dealloc(self.routes)
+        }
+        if self.mw_cap > 0usize {
+            dealloc(self.middlewares)
+        }
+    }
+
+    fn use_mw(&mut self, mw: fn(&mut GinContext)) {
+        let mut ptr = self.middlewares
+        let mut cap = self.mw_cap
+        if self.mw_len >= cap {
+            let new_cap = if cap == 0usize { 8usize } else { cap * 2usize }
+            let elem = sizeof(*const u8)
+            let fresh = alloc(new_cap * elem)
+            if self.mw_len > 0usize {
+                unsafe { copy_bytes(ptr, fresh, self.mw_len * elem) }
+                dealloc(ptr)
+            }
+            ptr = fresh
+            cap = new_cap
+        }
+        let elem = sizeof(*const u8)
+        unsafe {
+            let slot = (ptr as usize + self.mw_len * elem) as *mut *const u8
+            *slot = mw as *const u8
+        }
+        self.middlewares = ptr
+        self.mw_len = self.mw_len + 1usize
+        self.mw_cap = cap
+    }
+
+    fn handle_bytes(&mut self, method: &str, pattern: Bytes, handler: fn(&mut GinContext)) {
+        let mut ptr = self.routes
+        let mut cap = self.route_cap
+        if self.route_len >= cap {
+            let new_cap = if cap == 0usize { 16usize } else { cap * 2usize }
+            let elem = sizeof(GinRoute)
+            let fresh = alloc(new_cap * elem)
+            if self.route_len > 0usize {
+                unsafe { copy_bytes(ptr, fresh, self.route_len * elem) }
+                dealloc(ptr)
+            }
+            ptr = fresh
+            cap = new_cap
+        }
+        let elem = sizeof(GinRoute)
+        let entry = GinRoute {
+            method: Bytes::from_str(method),
+            pattern,
+            handler: unsafe { handler as *const u8 },
+        }
+        unsafe {
+            let slot = (ptr as usize + self.route_len * elem) as *mut GinRoute
+            *slot = entry
+        }
+        self.routes = ptr
+        self.route_len = self.route_len + 1usize
+        self.route_cap = cap
+    }
+
+    fn handle(&mut self, method, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle_bytes(method, Bytes::from_str(pattern), handler)
+
+    fn get(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("GET", pattern, handler)
+
+    fn post(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("POST", pattern, handler)
+
+    fn put(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("PUT", pattern, handler)
+
+    fn patch(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("PATCH", pattern, handler)
+
+    fn delete(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("DELETE", pattern, handler)
+
+    fn options(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("OPTIONS", pattern, handler)
+
+    fn any(&mut self, pattern: &str, handler: fn(&mut GinContext)) =
+        self.handle("*", pattern, handler)
+
+    fn group_route(&mut self, prefix, method, path: &str, handler: fn(&mut GinContext)) =
+        self.handle_bytes(method, gin_join_path(prefix, path), handler)
+
+    fn dispatch(&self, req: Request) -> Response {
+        let mut ctx = GinContext::new(req)
+        let mw_elem = sizeof(*const u8)
+        let mut m: usize = 0usize
+        while m < self.mw_len {
+            let slot = unsafe { *((self.middlewares as usize + m * mw_elem) as *const *const u8) }
+            let mw = unsafe { slot as *const fn(&mut GinContext) }
+            unsafe { (*mw)(&mut ctx) }
+            if ctx.aborted {
+                return ctx.res
+            }
+            m = m + 1usize
+        }
+        let path = ctx.req.path()
+        let method = ctx.req.method()
+        let star = Bytes::from_str("*")
+        let mut path_seen = false
+        let route_elem = sizeof(GinRoute)
+        let mut i: usize = 0usize
+        while i < self.route_len {
+            let r = unsafe { *((self.routes as usize + i * route_elem) as *const GinRoute) }
+            let none = r.pattern.prefix(0usize)
+            if match_path(&r.pattern, &path, &none).is_some() {
+                path_seen = true
+                if r.method.equals(&star) || r.method.equals(&method) {
+                    ctx.req.pattern = r.pattern
+                    let handler = unsafe { r.handler as *const fn(&mut GinContext) }
+                    unsafe { (*handler)(&mut ctx) }
+                    return ctx.res
+                }
+            }
+            i = i + 1usize
+        }
+        if path_seen {
+            ctx.json_error(405, "method not allowed")
+        } else {
+            ctx.json_error(404, "not found")
+        }
+        return ctx.res
+    }
+
+    // Dispatches a raw HTTP/1.1 request buffer without opening a socket.
+    fn handle_raw(&self, raw: Bytes) -> Response {
+        let req = parse_request(raw)
+        if req.target().is_empty() {
+            let mut ctx = GinContext::new(req)
+            ctx.json_error(400, "bad request")
+            return ctx.res
+        }
+        return self.dispatch(req)
+    }
+
+    fn handle_connection(&self, conn: &Socket) {
+        let buf = alloc(HTTP_MAX_REQUEST as usize)
+        let date = alloc(40)
+        let mut date_second: i64 = -1i64
+        while true {
+            let start_ms = monotonic_ms()
+            let got = read_request(conn, buf, HTTP_MAX_REQUEST as usize)
+            if got == - 1i64 {
+                break
+            }
+            let mut method = Bytes::from_str("-")
+            let mut path = Bytes::from_str("-")
+            let mut res = Response::new(413)
+            let mut keep_alive = false
+            if got > 0i64 {
+                let req = parse_request(Bytes::view(buf as *const u8, got as usize))
+                if req.target().is_empty() {
+                    let mut ctx = GinContext::new(req)
+                    ctx.json_error(400, "bad request")
+                    res = ctx.res
+                } else {
+                    keep_alive = wants_keep_alive(&req)
+                    method = req.method()
+                    path = req.path()
+                    if method.len == 0usize {
+                        method = Bytes::from_str("-")
+                    }
+                    if path.len == 0usize {
+                        path = Bytes::from_str("-")
+                    }
+                    res = self.dispatch(req)
+                }
+            }
+            let now = unix_now()
+            if now != date_second {
+                let _ = http_date(now, date)
+                date_second = now
+            }
+            let ok = write_response(conn, &res, Bytes::view(date as *const u8, 29usize), keep_alive)
+            if log_enabled() {
+                let mut elapsed = monotonic_ms() - start_ms
+                if elapsed < 0i64 {
+                    elapsed = 0i64
+                }
+                write_request_log(&method, &path, res.status, elapsed)
+            }
+            if !ok || !keep_alive {
+                break
+            }
+        }
+        dealloc(buf)
+        dealloc(date)
+    }
+
+    fn serve(&self, port: u16) -> i32 {
+        let server = tcp_socket()
+        let addr = address(port)
+        if socket_is_closed(&server) || !socket_set_reuseaddr(&server) || !socket_bind(&server, &addr) || !socket_listen(&server, 128) {
+            eprintln("gin: cannot open the port")
+            socket_close(&server)
+            release_address(addr)
+            return 1
+        }
+        release_address(addr)
+        let sig_state = umay_ops_block_shutdown_signals()
+        let status = alloc(4)
+        while true {
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            let ready = umay_ops_wait_accept(server.fd, 250)
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            if ready < 0 {
+                break
+            }
+            if ready == 0 {
+                let mut reaped = umay_waitpid(-1, status as *mut i32, 1)
+                while reaped > 0 {
+                    reaped = umay_waitpid(-1, status as *mut i32, 1)
+                }
+                continue
+            }
+            let conn = socket_accept(&server)
+            if socket_is_closed(&conn) {
+                continue
+            }
+            let _ = socket_set_read_timeout(&conn, 1000)
+            let _ = socket_set_nodelay(&conn)
+            let pid = spawn()
+            if is_child(pid) {
+                umay_ops_restore_signals(sig_state)
+                dealloc(status)
+                socket_close(&server)
+                self.handle_connection(&conn)
+                socket_close(&conn)
+                exit(0)
+            }
+            if pid < 0 {
+                self.handle_connection(&conn)
+            }
+            socket_close(&conn)
+            let mut reaped = umay_waitpid(-1, status as *mut i32, 1)
+            while reaped > 0 {
+                reaped = umay_waitpid(-1, status as *mut i32, 1)
+            }
+        }
+        let mut waited = umay_waitpid(-1, status as *mut i32, 0)
+        while waited > 0 || (waited < 0 && last_error() == 4) {
+            waited = umay_waitpid(-1, status as *mut i32, 0)
+        }
+        dealloc(status)
+        socket_close(&server)
+        umay_ops_finish_shutdown(sig_state)
+        return 0
+    }
+}

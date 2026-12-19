@@ -1,0 +1,42 @@
+// A Gin-style REST API on port 8080 built on `stdlib/gin.um`.
+//
+//     umay build examples/gin-api.um && ./dist/gin-api
+//     curl localhost:8080/health
+//     curl localhost:8080/api/v1/users/42
+//     curl -X POST -d '{"name":"umay"}' localhost:8080/api/v1/echo
+
+fn health(c: &mut GinContext) = c.json_ok("{{\"ok\":true,\"framework\":\"gin\"}}")
+
+fn get_user(c: &mut GinContext) {
+    let id = c.param("id")
+    let j = JsonOut::new().begin_object().key("id").string(id).end_object()
+    c.json(200, j.bytes())
+}
+
+fn echo(c: &mut GinContext) = c.json(201, c.body())
+
+fn auth_guard(c: &mut GinContext) {
+    if c.path_is("/api/v1/private") {
+        if c.header("authorization").is_none() {
+            c.abort_with_json(401, "missing authorization header")
+        }
+    }
+}
+
+fn private_ping(c: &mut GinContext) = c.json_ok("{{\"authorized\":true}}")
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.use_mw(gin_mw_cors)
+    app.use_mw(gin_mw_security_headers)
+    app.use_mw(gin_mw_no_cache)
+    app.use_mw(auth_guard)
+    app.get("/health", health)
+    app.group_route("/api/v1", "GET", "/users/:id", get_user)
+    app.group_route("/api/v1", "POST", "/echo", echo)
+    app.group_route("/api/v1", "GET", "/private", private_ping)
+    println("gin-api listening on 8080")
+    let rc = app.serve(8080u16)
+    app.release()
+    return rc
+}
