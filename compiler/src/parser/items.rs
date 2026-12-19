@@ -1235,7 +1235,58 @@ impl Parser {
 fn recognized_derive(attr: &Attribute) -> bool {
     attr.name == "derive"
         && !attr.args.is_empty()
-        && attr.args.iter().all(|a| a == "Copy" || a == "Json" || a == "Default")
+        && attr.args.iter().all(|a| a == "Copy" || a == "Json" || a == "Default" || a == "PartialEq")
+}
+
+/// Synthesizes `impl Name { fn eq(&self, other: &Name) -> bool { ... } }` for `#[derive(PartialEq)]`.
+fn synthesize_derive_partial_eq(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(PartialEq)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut checks = Vec::new();
+    for field in &s.fields {
+        let fname = &field.name;
+        let cmp = match &field.ty {
+            TypeExpr::Path(path) if path.segments.len() == 1 && path.segments[0].args.is_empty() => {
+                match path.segments[0].name.as_str() {
+                    "Bytes" => format!("self.{fname}.equals(&other.{fname})"),
+                    "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "i128" | "u8" | "u16"
+                    | "u32" | "u64" | "u128" | "usize" | "isize" | "f32" | "f64" => {
+                        format!("self.{fname} == other.{fname}")
+                    }
+                    _ => format!("self.{fname}.eq(&other.{fname})"),
+                }
+            }
+            _ => {
+                p.diagnostics.push(
+                    Diagnostic::error(
+                        "E0115",
+                        format!("`#[derive(PartialEq)]` cannot compare field `{fname}` of `{}`", s.name),
+                    )
+                    .at(field.ty.span()),
+                );
+                return None;
+            }
+        };
+        checks.push(cmp);
+    }
+    let sname = &s.name;
+    let body = if checks.is_empty() { "true".to_string() } else { checks.join(" && ") };
+    let src = format!("impl {sname} {{\n    pub fn eq(&self, other: &{sname}) -> bool = {body}\n}}\n");
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Synthesizes `impl Name { fn default() -> Name { ... } }` for `#[derive(Default)]`.
@@ -1443,6 +1494,9 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             let wants_default = attrs
                 .iter()
                 .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Default"));
+            let wants_eq = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "PartialEq"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
             if wants_json {
@@ -1452,6 +1506,11 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             }
             if wants_default {
                 if let Some(impl_item) = synthesize_derive_default(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
+            if wants_eq {
+                if let Some(impl_item) = synthesize_derive_partial_eq(s, p) {
                     p.pending_items.push(impl_item);
                 }
             }
@@ -1679,15 +1738,122 @@ fn rewrite_returns_in_expr(expr: &mut Expr, fn_name: &str, ensures: &[Block]) {
     }
 }
 
+/// Extracts `old(expr)` calls inside `ensures` blocks into pre-body `let`
+/// bindings (`__umay_old_0`, ...), enabling postconditions that compare the
+/// return value or mutated fields against entry-state values.
+fn extract_old_in_block(block: &mut Block, captures: &mut Vec<Stmt>) {
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let(l) => {
+                if let Some(init) = &mut l.init {
+                    extract_old_in_expr(init, captures);
+                }
+            }
+            StmtKind::Expr(e) => extract_old_in_expr(e, captures),
+            StmtKind::Item(_) => {}
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        extract_old_in_expr(tail, captures);
+    }
+}
+
+fn extract_old_in_expr(expr: &mut Expr, captures: &mut Vec<Stmt>) {
+    if let ExprKind::Call { callee, args, .. } = &mut expr.kind {
+        if matches!(&callee.kind, ExprKind::Ident(name) if name == "old") && args.len() == 1 {
+            let inner = args.remove(0);
+            let sp = expr.span;
+            let name = format!("__umay_old_{}", captures.len());
+            captures.push(Stmt {
+                kind: StmtKind::Let(LetStmt {
+                    mutable: false,
+                    pattern: Pattern {
+                        kind: PatternKind::Binding {
+                            name: name.clone(),
+                            mutable: false,
+                            by_ref: None,
+                        },
+                        span: sp,
+                    },
+                    ty: None,
+                    init: Some(inner),
+                    else_block: None,
+                    span: sp,
+                }),
+                span: sp,
+            });
+            *expr = Expr { kind: ExprKind::Ident(name), span: sp };
+            return;
+        }
+    }
+    match &mut expr.kind {
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Defer(b) => {
+            extract_old_in_block(b, captures);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            extract_old_in_expr(cond, captures);
+            extract_old_in_block(then_block, captures);
+            if let Some(eb) = else_branch {
+                extract_old_in_expr(eb, captures);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            extract_old_in_expr(scrutinee, captures);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    extract_old_in_expr(g, captures);
+                }
+                extract_old_in_expr(&mut arm.body, captures);
+            }
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Ref { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::Move(operand)
+        | ExprKind::Await { base: operand, .. }
+        | ExprKind::FieldAccess { base: operand, .. } => {
+            extract_old_in_expr(operand, captures);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index { base: lhs, index: rhs } => {
+            extract_old_in_expr(lhs, captures);
+            extract_old_in_expr(rhs, captures);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            extract_old_in_expr(callee, captures);
+            for a in args {
+                extract_old_in_expr(a, captures);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            extract_old_in_expr(receiver, captures);
+            for a in args {
+                extract_old_in_expr(a, captures);
+            }
+        }
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple { elems } => {
+            for e in elems {
+                extract_old_in_expr(e, captures);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Desugars Rattle-inspired `requires { ... }` / `ensures { ... }` contracts
 /// directly into checked preconditions and postconditions on the function body.
 fn wrap_body_with_contracts(
     fn_name: &str,
     mut body: Block,
     requires: Vec<Block>,
-    ensures: Vec<Block>,
+    mut ensures: Vec<Block>,
     has_ret: bool,
 ) -> Block {
+    let mut old_captures = Vec::new();
+    for b in &mut ensures {
+        extract_old_in_block(b, &mut old_captures);
+    }
     if !ensures.is_empty() {
         let tail_is_return = matches!(
             body.tail.as_deref().map(|e| &e.kind),
@@ -1702,11 +1868,12 @@ fn wrap_body_with_contracts(
             }
         }
     }
-    if !requires.is_empty() {
+    if !requires.is_empty() || !old_captures.is_empty() {
         let mut prefix: Vec<Stmt> = requires
             .into_iter()
             .map(|b| contract_check_stmt(b, format!("contract violation: requires failed in `{fn_name}`")))
             .collect();
+        prefix.extend(old_captures);
         prefix.extend(body.stmts);
         body.stmts = prefix;
     }

@@ -136,7 +136,23 @@ while i < 5i64
 }
 ```
 
-Bidirectional expected-type hinting applies to free-function calls (`f(Option::None)`), method calls (`store.set_opt(Option::None)`), `return Option::None`, and struct literal fields (`User { nickname: Option::None }`).
+Bidirectional expected-type hinting applies to free-function calls (`f(Option::None)`), method calls (`store.set_opt(Option::None)`), `return Option::None`, struct literal fields (`User { nickname: Option::None }`), assignment RHS (`x = Option::None`), `if`/`else` branches, and `match` arms.
+
+`ensures { ... }` also supports `old(expr)` snapshots captured right after `requires` and before body execution:
+
+```umay
+fn inc(&mut self, delta: i64) -> i64
+    requires { delta > 0i64 }
+    ensures { self.val == old(self.val) + delta }
+{
+    self.val = self.val + delta
+    return self.val
+}
+```
+
+`#[derive(PartialEq)]` synthesizes `pub fn eq(&self, other: &Self) -> bool` for structs containing primitives, `Bytes`, and nested `PartialEq` structs.
+
+Built-in prelude assertions: `assert(cond)`, `assert_msg(cond, msg)`, `assert_eq_i64(a, b)`, `assert_eq_bool(a, b)`, `assert_eq_str(a, b)`.
 
 ## 10. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 

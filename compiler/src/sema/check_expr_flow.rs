@@ -15,11 +15,16 @@ impl FnChecker<'_, '_> {
         then_block: &ast::Block,
         else_branch: Option<&ast::Expr>,
         span: crate::source::Span,
+        hint: Option<TyId>,
     ) -> HirExpr {
         let cond = self.check_condition(cond, "if");
-        let then_block = self.check_block(then_block);
+        let clean_hint = hint.filter(|t| !self.cx.cx.is_error(*t) && !is_unit(&self.cx.cx, *t));
+        let then_block = self.check_block_hinted(then_block, clean_hint);
         let then_ty = self.block_ty(&then_block);
-        let else_hir = else_branch.map(|e| Box::new(self.check_expr(e)));
+        let else_hint = clean_hint.or_else(|| {
+            (!self.cx.cx.is_error(then_ty) && !is_never(&self.cx.cx, then_ty)).then_some(then_ty)
+        });
+        let else_hir = else_branch.map(|e| Box::new(self.check_expr_hinted(e, else_hint)));
 
         let ty = match &else_hir {
             None => {
@@ -139,7 +144,13 @@ impl FnChecker<'_, '_> {
 
     // ---- match -----------------------------------------------------------
 
-    pub fn check_match(&mut self, scrutinee: &ast::Expr, arms: &[ast::MatchArm], span: crate::source::Span) -> HirExpr {
+    pub fn check_match(
+        &mut self,
+        scrutinee: &ast::Expr,
+        arms: &[ast::MatchArm],
+        span: crate::source::Span,
+        hint: Option<TyId>,
+    ) -> HirExpr {
         let mut scrut = self.check_expr(scrutinee);
         // Matching on a reference inspects the value behind it. Without this a
         // method taking `&self` could not match on its own receiver, which is the
@@ -163,16 +174,17 @@ impl FnChecker<'_, '_> {
             return self.error_hir(span);
         }
 
+        let clean_hint = hint.filter(|t| !self.cx.cx.is_error(*t) && !is_unit(&self.cx.cx, *t));
         let mut checked_arms = Vec::new();
         let mut result_ty: Option<TyId> = None;
         for arm in arms {
             self.scopes.push_frame();
             let hir_pattern = self.bind_pattern(&arm.pattern, scrut_ty, false);
             let guard_hir = arm.guard.as_ref().map(|g| self.check_expr(g));
-            // The type the earlier arms settled on is the best hint the later ones
-            // can have: `Result::Err(_) => Option::None` reads its `T` from the
-            // `Ok` arm above it.
-            let body = self.check_expr_hinted(&arm.body, result_ty);
+            // Prefer the outer expected type when earlier arms have not settled
+            // on a concrete type yet: `let x: Option<i64> = match k { 0 => Option::None, ... }`.
+            let arm_hint = result_ty.or(clean_hint);
+            let body = self.check_expr_hinted(&arm.body, arm_hint);
             self.scopes.pop_frame();
             let body_ty = body.ty;
             result_ty = Some(match result_ty {

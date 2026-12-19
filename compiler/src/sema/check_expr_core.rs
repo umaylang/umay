@@ -117,9 +117,9 @@ impl FnChecker<'_, '_> {
             ast::ExprKind::ArrayRepeat { value, count } => self.check_array_repeat(value, count, span),
             ast::ExprKind::Tuple { elems } => self.check_tuple_lit(elems, span),
             ast::ExprKind::If { cond, then_block, else_branch } => {
-                self.check_if(cond, then_block, else_branch.as_deref(), span)
+                self.check_if(cond, then_block, else_branch.as_deref(), span, hint)
             }
-            ast::ExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, span),
+            ast::ExprKind::Match { scrutinee, arms } => self.check_match(scrutinee, arms, span, hint),
             ast::ExprKind::While { cond, body } => self.check_while(cond, body, span),
             ast::ExprKind::Loop { body } => {
                 // `loop { break value }` has the value's type. Reporting `()` made
@@ -135,7 +135,7 @@ impl FnChecker<'_, '_> {
             }
             ast::ExprKind::For { pattern, iter, body } => self.check_for(pattern, iter, body, span),
             ast::ExprKind::Block(b) => {
-                let block = self.check_block(b);
+                let block = self.check_block_hinted(b, hint);
                 let ty = self.block_ty(&block);
                 HirExpr { kind: HirExprKind::Block(block), ty, span }
             }

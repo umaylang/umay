@@ -259,7 +259,8 @@ impl FnChecker<'_, '_> {
     /// `place = value`
     pub(crate) fn check_assign(&mut self, lhs: &ast::Expr, rhs: &ast::Expr, span: crate::source::Span) -> HirExpr {
         let place = self.check_expr(lhs);
-        let value = self.check_expr(rhs);
+        let rhs_hint = (!self.cx.cx.is_error(place.ty)).then_some(place.ty);
+        let value = self.check_expr_hinted(rhs, rhs_hint);
         let unit = self.cx.cx.unit();
 
         if !self.is_place(&place) {

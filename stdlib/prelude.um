@@ -166,3 +166,37 @@ pub fn write_u32(ptr: *mut u8, value: u32) {
 pub fn panic(message: *const u8) {
     umay_fail(message)
 }
+
+// ---------------------------------------------------------------------------
+// Assertions
+// ---------------------------------------------------------------------------
+
+pub fn assert(cond: bool) {
+    if !cond {
+        umay_fail("assertion failed")
+    }
+}
+
+pub fn assert_msg(cond: bool, message: *const u8) {
+    if !cond {
+        umay_fail(message)
+    }
+}
+
+pub fn assert_eq_i64(actual: i64, expected: i64) {
+    if actual != expected {
+        umay_fail("assert_eq_i64 failed")
+    }
+}
+
+pub fn assert_eq_bool(actual: bool, expected: bool) {
+    if actual != expected {
+        umay_fail("assert_eq_bool failed")
+    }
+}
+
+pub fn assert_eq_str(actual: *const u8, expected: *const u8) {
+    if !umay_str_eq(actual, expected) {
+        umay_fail("assert_eq_str failed")
+    }
+}

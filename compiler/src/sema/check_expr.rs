@@ -165,13 +165,17 @@ impl<'c, 's> FnChecker<'c, 's> {
     // ---- blocks & statements ---------------------------------------------
 
     pub fn check_block(&mut self, block: &ast::Block) -> HirBlock {
+        self.check_block_hinted(block, None)
+    }
+
+    pub fn check_block_hinted(&mut self, block: &ast::Block, hint: Option<TyId>) -> HirBlock {
         self.scopes.push_frame();
         let before = self.locals.len();
         let mut stmts = Vec::new();
         for stmt in &block.stmts {
             self.check_stmt(stmt, &mut stmts);
         }
-        let tail = block.tail.as_ref().map(|e| Box::new(self.check_expr(e)));
+        let tail = block.tail.as_ref().map(|e| Box::new(self.check_expr_hinted(e, hint)));
         // Block value type check.
         if let Some(t) = &tail {
             if self.cx.cx.is_error(t.ty) {

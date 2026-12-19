@@ -45,20 +45,24 @@ while let Option::Some(next) = next_item(&mut cursor) {
 let r = handle(Option::None)
 let ok = classify(Result::Ok(7i64))
 
-// Compile-time JSON & Default derives
-#[derive(Json, Default)]
+// Compile-time JSON, Default & PartialEq derives
+#[derive(Json, Default, PartialEq)]
 struct Item {
     name: Bytes,
     count: i64,
 }
 ```
 
-## 3. Contracts (`requires` / `ensures`)
+## 3. Contracts (`requires` / `ensures` / `old()` / `invariant`) & Assertions
 
-- `requires` and `ensures` are **contextual keywords** (safe to use as variable names elsewhere).
+- `requires`, `ensures`, and `invariant` are **contextual keywords** (safe to use as variable names elsewhere).
 - Multiple `requires { ... }` and `ensures { ... }` blocks may be stacked on any free function, `impl` method, or expression-bodied function.
 - `ensures` binds `result` to the returned value across **both** tail expressions and early `return` paths (does not rewrite `return` inside nested closures).
-- Violations panic cleanly with `contract violation: requires/ensures failed in \`<fn>\`` and integrate with `GinApp::dispatch_safe` / `Umin::dispatch_safe`.
+- `old(expr)` inside `ensures { ... }` snapshots pre-state values right after `requires` and before the body executes (e.g. `ensures { self.val == old(self.val) + delta }`).
+- `invariant { ... }` works on `while`, `while let`, `loop`, and `for` (checked on entry for `while`/`loop` and at the top of every iteration).
+- Violations panic cleanly with `contract violation: ...` and integrate with `GinApp::dispatch_safe` / `Umin::dispatch_safe`.
+- Built-in prelude assertions: `assert(cond)`, `assert_msg(cond, msg)`, `assert_eq_i64(a, b)`, `assert_eq_bool(a, b)`, `assert_eq_str(a, b)`.
+- Full bidirectional `Option`/`Result` hinting across `let`, `return`, free calls, method calls, struct literal fields, assignment RHS, `if`/`else`, and `match` arms.
 
 ## 4. Common Diagnostics & Fast Fixes
 
