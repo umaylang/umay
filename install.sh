@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs a prebuilt UMAY compiler on Linux or macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/agnogad/umay/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/umaylang/umay/main/install.sh | sh
 #
 # Set UMAY_VERSION to install a specific release, UMAY_INSTALL_DIR to choose the
 # destination (default: ~/.local/bin), or UMAY_BASE_URL to download from a mirror.
@@ -9,7 +9,7 @@
 
 set -eu
 
-repo="${UMAY_REPO:-agnogad/umay}"
+repo="${UMAY_REPO:-umaylang/umay}"
 install_dir="${UMAY_INSTALL_DIR:-${HOME}/.local/bin}"
 api="${UMAY_API:-https://api.github.com/repos/${repo}/releases/latest}"
 

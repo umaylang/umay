@@ -1,10 +1,14 @@
 <div align="center">
-  <img src="assets/logo.jpg" alt="UMAY logo" width="140" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png" />
+    <img src="assets/logo.png" alt="UMAY logo" width="180" />
+  </picture>
   <h1>UMAY</h1>
   <p><strong>A native systems language with Rust-style ownership, direct x86_64 &amp; AArch64 backends, a compiler you can read, and diagnostics built for humans and agents.</strong></p>
 
   <p>
-    <a href="https://github.com/agnogad/umay/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/agnogad/umay/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
+    <a href="https://github.com/umaylang/umay/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/umaylang/umay/ci.yml?style=flat-square&label=CI" alt="CI" /></a>
     <a href="#license"><img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT OR Apache-2.0" /></a>
     <a href="#installing-from-source"><img src="https://img.shields.io/badge/rustc-1.75%2B-orange?style=flat-square" alt="Rust 1.75+" /></a>
     <img src="https://img.shields.io/badge/backends-x86__64%20%7C%20AArch64-38BDF8?style=flat-square" alt="Backends" />
@@ -98,13 +102,13 @@ source or observable behaviour unless it opts into a feature gate.
 Linux x86_64, Linux ARM64, Intel macOS and Apple Silicon:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/agnogad/umay/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/umaylang/umay/main/install.sh | sh
 ```
 
 The installer reads the latest release, verifies its SHA-256, and puts `umay`
 in `~/.local/bin`. Pin a version with `UMAY_VERSION`, or change the destination
 with `UMAY_INSTALL_DIR`. On Windows, download the `x86_64-windows` or
-`aarch64-windows` zip from the [releases page](https://github.com/agnogad/umay/releases)
+`aarch64-windows` zip from the [releases page](https://github.com/umaylang/umay/releases)
 and add `umay.exe` to `PATH`. Every archive has a `.sha256` sibling.
 
 ### From source
@@ -112,7 +116,7 @@ and add `umay.exe` to `PATH`. Every archive has a `.sha256` sibling.
 Requires Rust 1.75 or newer and a C compiler/linker for generated programs.
 
 ```sh
-git clone https://github.com/agnogad/umay.git
+git clone https://github.com/umaylang/umay.git
 cd umay
 cargo build --release
 ./target/release/umay version
