@@ -1,0 +1,122 @@
+// RFC 9113 HTTP/2 binary framing layer in pure UMAY.
+
+const H2_DATA: u8 = 0u8
+const H2_HEADERS: u8 = 1u8
+const H2_PRIORITY: u8 = 2u8
+const H2_RST_STREAM: u8 = 3u8
+const H2_SETTINGS: u8 = 4u8
+const H2_PING: u8 = 6u8
+const H2_GOAWAY: u8 = 7u8
+const H2_WINDOW_UPDATE: u8 = 8u8
+
+const H2_FLAG_ACK: u8 = 1u8
+const H2_FLAG_END_STREAM: u8 = 1u8
+const H2_FLAG_END_HEADERS: u8 = 4u8
+
+struct H2Frame {
+    kind: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: Bytes,
+    total_len: usize,
+}
+
+fn h2_preface() -> Bytes = Bytes::from_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+
+fn h2_is_preface(raw: Bytes) -> bool = raw.starts_with(h2_preface())
+
+fn h2_write_be24(buf: *mut u8, off: usize, val: usize) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, ((val >> 16usize) & 255usize) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, ((val >> 8usize) & 255usize) as u8)
+        write_byte((buf as usize + off + 2usize) as *mut u8, (val & 255usize) as u8)
+    }
+}
+
+fn h2_read_be24(buf: *const u8, off: usize) -> usize {
+    let b0 = unsafe { read_byte((buf as usize + off) as *const u8) } as usize
+    let b1 = unsafe { read_byte((buf as usize + off + 1usize) as *const u8) } as usize
+    let b2 = unsafe { read_byte((buf as usize + off + 2usize) as *const u8) } as usize
+    return (b0 << 16usize) | (b1 << 8usize) | b2
+}
+
+fn h2_write_be32(buf: *mut u8, off: usize, val: u32) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, (val >> 24u32) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, (val >> 16u32) as u8)
+        write_byte((buf as usize + off + 2usize) as *mut u8, (val >> 8u32) as u8)
+        write_byte((buf as usize + off + 3usize) as *mut u8, val as u8)
+    }
+}
+
+fn h2_read_be32(buf: *const u8, off: usize) -> u32 {
+    let b0 = unsafe { read_byte((buf as usize + off) as *const u8) } as u32
+    let b1 = unsafe { read_byte((buf as usize + off + 1usize) as *const u8) } as u32
+    let b2 = unsafe { read_byte((buf as usize + off + 2usize) as *const u8) } as u32
+    let b3 = unsafe { read_byte((buf as usize + off + 3usize) as *const u8) } as u32
+    return (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+// Encodes one 9-byte HTTP/2 frame header followed by `payload`.
+fn h2_encode_frame(kind, flags: u8, stream_id: u32, payload: Bytes) -> Bytes {
+    let total = 9usize + payload.len
+    let buf = alloc(total)
+    h2_write_be24(buf, 0usize, payload.len)
+    unsafe {
+        write_byte((buf as usize + 3usize) as *mut u8, kind)
+        write_byte((buf as usize + 4usize) as *mut u8, flags)
+    }
+    h2_write_be32(buf, 5usize, stream_id & 2147483647u32)
+    if payload.len > 0usize {
+        unsafe { copy_bytes(payload.data as *mut u8, (buf as usize + 9usize) as *mut u8, payload.len) }
+    }
+    return Bytes::view(buf as *const u8, total)
+}
+
+// Decodes one HTTP/2 frame from `raw`, returning `Option::None` if incomplete.
+fn h2_decode_frame(raw: Bytes) -> Option<H2Frame> {
+    if raw.len < 9usize {
+        return Option::None
+    }
+    let plen = h2_read_be24(raw.data, 0usize)
+    let total = 9usize + plen
+    if raw.len < total {
+        return Option::None
+    }
+    let kind = raw.get(3usize)
+    let flags = raw.get(4usize)
+    let stream_id = h2_read_be32(raw.data, 5usize) & 2147483647u32
+    let payload = raw.range(9usize, total)
+    return Option::Some(H2Frame { kind, flags, stream_id, payload, total_len: total })
+}
+
+fn h2_encode_settings_empty() -> Bytes = h2_encode_frame(H2_SETTINGS, 0u8, 0u32, Bytes::from_str(""))
+
+fn h2_encode_settings_ack() -> Bytes = h2_encode_frame(H2_SETTINGS, H2_FLAG_ACK, 0u32, Bytes::from_str(""))
+
+fn h2_encode_ping_ack(opaque: Bytes) -> Bytes {
+    let p = if opaque.len >= 8usize { opaque.prefix(8usize) } else { opaque }
+    return h2_encode_frame(H2_PING, H2_FLAG_ACK, 0u32, p)
+}
+
+fn h2_encode_window_update(stream_id, increment: u32) -> Bytes {
+    let buf = alloc(4usize)
+    h2_write_be32(buf, 0usize, increment & 2147483647u32)
+    let out = h2_encode_frame(H2_WINDOW_UPDATE, 0u8, stream_id, Bytes::view(buf as *const u8, 4usize))
+    dealloc(buf)
+    return out
+}
+
+fn h2_encode_goaway(last_stream_id, error_code: u32) -> Bytes {
+    let buf = alloc(8usize)
+    h2_write_be32(buf, 0usize, last_stream_id & 2147483647u32)
+    h2_write_be32(buf, 4usize, error_code)
+    let out = h2_encode_frame(H2_GOAWAY, 0u8, 0u32, Bytes::view(buf as *const u8, 8usize))
+    dealloc(buf)
+    return out
+}
+
+fn h2_encode_data(stream_id: u32, data: Bytes, end_stream: bool) -> Bytes {
+    let flags = if end_stream { H2_FLAG_END_STREAM } else { 0u8 }
+    return h2_encode_frame(H2_DATA, flags, stream_id, data)
+}

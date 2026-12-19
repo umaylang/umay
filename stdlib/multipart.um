@@ -1,0 +1,151 @@
+// RFC 7578 `multipart/form-data` upload parser in pure UMAY.
+
+struct MultipartPart {
+    name: Bytes,
+    filename: Bytes,
+    content_type: Bytes,
+    data: Bytes,
+}
+
+// Extracts the `boundary` parameter from a `Content-Type: multipart/form-data; boundary=...` header.
+fn multipart_boundary(content_type: Bytes) -> Option<Bytes> {
+    let key = Bytes::from_str("boundary=")
+    let Option::Some(idx) = content_type.find_slice(key, 0usize) else {
+        return Option::None
+    }
+    let mut rest = content_type.from(idx + key.len)
+    if rest.len == 0usize {
+        return Option::None
+    }
+    if rest.get(0usize) == '"' as u8 {
+        rest = rest.from(1usize)
+        let end = match rest.find_byte('"' as u8, 0usize) {
+            Option::Some(q) => q,
+            Option::None => return Option::None,
+        }
+        return Option::Some(rest.prefix(end))
+    }
+    let end = match rest.find_byte(';' as u8, 0usize) {
+        Option::Some(s) => s,
+        Option::None => rest.len,
+    }
+    let b = trim(rest.prefix(end))
+    if b.len == 0usize {
+        return Option::None
+    }
+    return Option::Some(b)
+}
+
+fn mp_extract_quoted(header: Bytes, key: &str) -> Bytes {
+    let kb = Bytes::from_str(key)
+    let Option::Some(idx) = header.find_slice(kb, 0usize) else {
+        return Bytes::from_str("")
+    }
+    let rest = header.from(idx + kb.len)
+    let Option::Some(end) = rest.find_byte('"' as u8, 0usize) else {
+        return Bytes::from_str("")
+    }
+    return rest.prefix(end)
+}
+
+fn mp_build_delim(boundary: Bytes) -> Bytes {
+    let buf = alloc(boundary.len + 2usize)
+    unsafe {
+        write_byte(buf, '-' as u8)
+        write_byte((buf as usize + 1usize) as *mut u8, '-' as u8)
+        copy_bytes(boundary.data as *mut u8, (buf as usize + 2usize) as *mut u8, boundary.len)
+    }
+    return Bytes::view(buf as *const u8, boundary.len + 2usize)
+}
+
+// Finds the first part with form field `field_name` in a multipart HTTP request.
+fn multipart_part(req: &Request, field_name: &str) -> Option<MultipartPart> {
+    let Option::Some(ct_hdr) = req.header("content-type") else {
+        return Option::None
+    }
+    let Option::Some(boundary) = multipart_boundary(ct_hdr) else {
+        return Option::None
+    }
+    let body = req.body()
+    let delim = mp_build_delim(boundary)
+    let target = Bytes::from_str(field_name)
+    let crlf2 = Bytes::from_str("\r\n\r\n")
+    let mut pos: usize = 0usize
+
+    while true {
+        let Option::Some(dpos) = body.find_slice(delim, pos) else {
+            break
+        }
+        let after = dpos + delim.len
+        if after + 2usize > body.len {
+            break
+        }
+        // Closing boundary `--<boundary>--`.
+        if body.get(after) == '-' as u8 && body.get(after + 1usize) == '-' as u8 {
+            break
+        }
+        let part_start = after + 2usize
+        let Option::Some(next_delim) = body.find_slice(delim, part_start) else {
+            break
+        }
+        let part_end = if next_delim >= 2usize { next_delim - 2usize } else { next_delim }
+        let part_raw = body.range(part_start, part_end)
+        let Option::Some(hsep) = part_raw.find_slice(crlf2, 0usize) else {
+            pos = next_delim
+            continue
+        }
+        let hdrs = part_raw.prefix(hsep)
+        let data = part_raw.from(hsep + 4usize)
+        let name = mp_extract_quoted(hdrs, "name=\"")
+        if name.equals(&target) {
+            let filename = mp_extract_quoted(hdrs, "filename=\"")
+            let p_ct = header_value(&hdrs, "content-type").unwrap_or(Bytes::from_str("text/plain"))
+            dealloc(delim.data as *mut u8)
+            return Option::Some(MultipartPart { name, filename, content_type: p_ct, data })
+        }
+        pos = next_delim
+    }
+    dealloc(delim.data as *mut u8)
+    return Option::None
+}
+
+// Finds an uploaded file part (must carry a non-empty `filename`).
+fn multipart_file(req: &Request, field_name: &str) -> Option<MultipartPart> {
+    let Option::Some(part) = multipart_part(req, field_name) else {
+        return Option::None
+    }
+    if part.filename.is_empty() {
+        return Option::None
+    }
+    return Option::Some(part)
+}
+
+// Counts the total number of parts in a multipart HTTP request.
+fn multipart_count(req: &Request) -> usize {
+    let Option::Some(ct_hdr) = req.header("content-type") else {
+        return 0usize
+    }
+    let Option::Some(boundary) = multipart_boundary(ct_hdr) else {
+        return 0usize
+    }
+    let body = req.body()
+    let delim = mp_build_delim(boundary)
+    let mut pos: usize = 0usize
+    let mut count: usize = 0usize
+    while true {
+        let Option::Some(dpos) = body.find_slice(delim, pos) else {
+            break
+        }
+        let after = dpos + delim.len
+        if after + 2usize > body.len {
+            break
+        }
+        if body.get(after) == '-' as u8 && body.get(after + 1usize) == '-' as u8 {
+            break
+        }
+        count = count + 1usize
+        pos = after + 2usize
+    }
+    dealloc(delim.data as *mut u8)
+    return count
+}

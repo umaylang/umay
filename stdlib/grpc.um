@@ -1,0 +1,52 @@
+// gRPC length-prefixed binary message framing over HTTP/2 in pure UMAY.
+
+const GRPC_OK: i32 = 0
+const GRPC_CANCELLED: i32 = 1
+const GRPC_UNKNOWN: i32 = 2
+const GRPC_INVALID_ARGUMENT: i32 = 3
+const GRPC_NOT_FOUND: i32 = 5
+const GRPC_INTERNAL: i32 = 13
+
+struct GrpcMessage {
+    compressed: bool,
+    payload: Bytes,
+    total_len: usize,
+}
+
+// Encodes one gRPC Length-Prefixed-Message (`1-byte flag + 4-byte BE length + payload`).
+fn grpc_encode_message(compressed: bool, payload: Bytes) -> Bytes {
+    let total = 5usize + payload.len
+    let buf = alloc(total)
+    unsafe { write_byte(buf, if compressed { 1u8 } else { 0u8 }) }
+    h2_write_be32(buf, 1usize, payload.len as u32)
+    if payload.len > 0usize {
+        unsafe { copy_bytes(payload.data as *mut u8, (buf as usize + 5usize) as *mut u8, payload.len) }
+    }
+    return Bytes::view(buf as *const u8, total)
+}
+
+// Decodes one gRPC Length-Prefixed-Message from `raw`.
+fn grpc_decode_message(raw: Bytes) -> Option<GrpcMessage> {
+    if raw.len < 5usize {
+        return Option::None
+    }
+    let compressed = raw.get(0usize) != 0u8
+    let plen = h2_read_be32(raw.data, 1usize) as usize
+    let total = 5usize + plen
+    if raw.len < total {
+        return Option::None
+    }
+    return Option::Some(GrpcMessage {
+        compressed,
+        payload: raw.range(5usize, total),
+        total_len: total,
+    })
+}
+
+// True when `req` carries a `Content-Type: application/grpc*` header.
+fn grpc_is_request(req: &Request) -> bool {
+    let Option::Some(ct) = req.header("content-type") else {
+        return false
+    }
+    return ct.starts_with_str("application/grpc")
+}

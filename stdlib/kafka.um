@@ -1,0 +1,90 @@
+// Kafka binary wire-protocol core framing helpers in pure UMAY.
+
+const KAFKA_API_PRODUCE: u16 = 0u16
+const KAFKA_API_FETCH: u16 = 1u16
+const KAFKA_API_METADATA: u16 = 3u16
+const KAFKA_API_VERSIONS: u16 = 18u16
+
+fn kafka_write_be16(buf: *mut u8, off: usize, val: u16) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, ((val >> 8u16) & 255u16) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, (val & 255u16) as u8)
+    }
+}
+
+fn kafka_write_be32(buf: *mut u8, off: usize, val: u32) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, (val >> 24u32) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, (val >> 16u32) as u8)
+        write_byte((buf as usize + off + 2usize) as *mut u8, (val >> 8u32) as u8)
+        write_byte((buf as usize + off + 3usize) as *mut u8, val as u8)
+    }
+}
+
+fn kafka_read_i16_be(raw: &Bytes, off: usize) -> i32 {
+    if off + 2usize > raw.len {
+        return 0
+    }
+    return ((raw.get(off) as i32) << 8) | (raw.get(off + 1usize) as i32)
+}
+
+fn kafka_read_i32_be(raw: &Bytes, off: usize) -> i32 {
+    if off + 4usize > raw.len {
+        return 0
+    }
+    let b0 = raw.get(off) as u32
+    let b1 = raw.get(off + 1usize) as u32
+    let b2 = raw.get(off + 2usize) as u32
+    let b3 = raw.get(off + 3usize) as u32
+    return ((b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3) as i32
+}
+
+fn kafka_read_frame_len(raw: &Bytes) -> i32 = kafka_read_i32_be(raw, 0usize)
+
+fn kafka_read_correlation_id(raw: &Bytes) -> i32 = kafka_read_i32_be(raw, 8usize)
+
+// Encodes a Kafka v0 `ApiVersions` request frame.
+fn kafka_encode_api_versions_req(correlation_id: u32, client_id: &str) -> Bytes {
+    let cb = Bytes::from_str(client_id)
+    let body_len = 8usize + 2usize + cb.len
+    let buf = alloc(4usize + body_len)
+    kafka_write_be32(buf, 0usize, body_len as u32)
+    kafka_write_be16(buf, 4usize, KAFKA_API_VERSIONS)
+    kafka_write_be16(buf, 6usize, 0u16)
+    kafka_write_be32(buf, 8usize, correlation_id)
+    kafka_write_be16(buf, 12usize, cb.len as u16)
+    let _ = put_text(buf, 14usize, cb)
+    return Bytes::view(buf as *const u8, 4usize + body_len)
+}
+
+// Encodes a Kafka v0 `Produce` request header frame carrying `payload`.
+fn kafka_encode_produce_req(correlation_id: u32, client_id, topic: &str, partition: u32, payload: Bytes) -> Bytes {
+    let cb = Bytes::from_str(client_id)
+    let tb = Bytes::from_str(topic)
+    let body_len = 8usize + 2usize + cb.len + 2usize + 4usize + 4usize + 2usize + tb.len + 4usize + 4usize + 4usize + payload.len
+    let buf = alloc(4usize + body_len)
+    kafka_write_be32(buf, 0usize, body_len as u32)
+    kafka_write_be16(buf, 4usize, KAFKA_API_PRODUCE)
+    kafka_write_be16(buf, 6usize, 0u16)
+    kafka_write_be32(buf, 8usize, correlation_id)
+    kafka_write_be16(buf, 12usize, cb.len as u16)
+    let mut n = put_text(buf, 14usize, cb)
+    kafka_write_be16(buf, n, 1u16)
+    n = n + 2usize
+    kafka_write_be32(buf, n, 1000u32)
+    n = n + 4usize
+    kafka_write_be32(buf, n, 1u32)
+    n = n + 4usize
+    kafka_write_be16(buf, n, tb.len as u16)
+    n = put_text(buf, n + 2usize, tb)
+    kafka_write_be32(buf, n, 1u32)
+    n = n + 4usize
+    kafka_write_be32(buf, n, partition)
+    n = n + 4usize
+    kafka_write_be32(buf, n, payload.len as u32)
+    n = n + 4usize
+    if payload.len > 0usize {
+        unsafe { copy_bytes(payload.data as *mut u8, (buf as usize + n) as *mut u8, payload.len) }
+    }
+    return Bytes::view(buf as *const u8, 4usize + body_len)
+}

@@ -1,0 +1,69 @@
+// S3-compatible AWS Signature Version 4 (SigV4) signing helpers in pure UMAY.
+// Works with AWS S3, MinIO, Cloudflare R2, and Backblaze B2.
+
+fn s3_sha256_hex(data: &Bytes) -> Bytes {
+    let digest = alloc(32usize)
+    sha256(data, digest)
+    let out = alloc(65usize)
+    let dview = Bytes::view(digest as *const u8, 32usize)
+    let n = hex_encode(&dview, out)
+    unsafe { write_byte((out as usize + n) as *mut u8, 0u8) }
+    dealloc(digest)
+    return Bytes::view(out as *const u8, n)
+}
+
+fn s3_hmac_step(key: Bytes, msg: &str) -> Bytes {
+    let out = alloc(32usize)
+    let mb = Bytes::from_str(msg)
+    hmac_sha256(&key, &mb, out)
+    return Bytes::view(out as *const u8, 32usize)
+}
+
+// Derives the 32-byte AWS SigV4 signing key (`kSigning`).
+fn s3_sigv4_signing_key(secret, date_yyyymmdd, region, service: &str) -> Bytes {
+    let sb = Bytes::from_str(secret)
+    let kbuf = alloc(4usize + sb.len)
+    let mut n = put_text(kbuf, 0usize, Bytes::from_str("AWS4"))
+    n = put_text(kbuf, n, sb)
+    let k0 = Bytes::view(kbuf as *const u8, n)
+    let k_date = s3_hmac_step(k0, date_yyyymmdd)
+    dealloc(kbuf)
+    let k_region = s3_hmac_step(k_date, region)
+    dealloc(k_date.data as *mut u8)
+    let k_service = s3_hmac_step(k_region, service)
+    dealloc(k_region.data as *mut u8)
+    let k_sign = s3_hmac_step(k_service, "aws4_request")
+    dealloc(k_service.data as *mut u8)
+    return k_sign
+}
+
+// Computes the lowercase hex AWS SigV4 signature for `string_to_sign`.
+fn s3_sigv4_signature(signing_key, string_to_sign: &Bytes) -> Bytes {
+    let digest = alloc(32usize)
+    hmac_sha256(signing_key, string_to_sign, digest)
+    let out = alloc(65usize)
+    let dview = Bytes::view(digest as *const u8, 32usize)
+    let n = hex_encode(&dview, out)
+    unsafe { write_byte((out as usize + n) as *mut u8, 0u8) }
+    dealloc(digest)
+    return Bytes::view(out as *const u8, n)
+}
+
+// Builds the `Authorization: AWS4-HMAC-SHA256 ...` header value.
+fn s3_authorization_header(access_key, scope, signed_headers, signature: &str) -> Bytes {
+    let ak = Bytes::from_str(access_key)
+    let sc = Bytes::from_str(scope)
+    let sh = Bytes::from_str(signed_headers)
+    let sg = Bytes::from_str(signature)
+    let buf = alloc(96usize + ak.len + sc.len + sh.len + sg.len)
+    let mut n = put_text(buf, 0usize, Bytes::from_str("AWS4-HMAC-SHA256 Credential="))
+    n = put_text(buf, n, ak)
+    n = put_text(buf, n, Bytes::from_str("/"))
+    n = put_text(buf, n, sc)
+    n = put_text(buf, n, Bytes::from_str(", SignedHeaders="))
+    n = put_text(buf, n, sh)
+    n = put_text(buf, n, Bytes::from_str(", Signature="))
+    n = put_text(buf, n, sg)
+    unsafe { write_byte((buf as usize + n) as *mut u8, 0u8) }
+    return Bytes::view(buf as *const u8, n)
+}

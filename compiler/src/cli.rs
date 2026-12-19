@@ -1382,6 +1382,11 @@ fn cmd_build(args: &[String], run: bool) -> u8 {
         for flag in target.linker_flags() {
             link.arg(flag);
         }
+        if let Ok(extra) = std::env::var("UMAY_LDFLAGS") {
+            for flag in extra.split_whitespace() {
+                link.arg(flag);
+            }
+        }
         // After the objects, so the linker has seen the references first.
         for lib in umayc::target::Target::system_libraries(&assembly) {
             link.arg(lib);

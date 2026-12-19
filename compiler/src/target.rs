@@ -549,7 +549,12 @@ impl Target {
     /// macOS/Windows webview backend is added (cli.rs is out of scope here).
     pub fn system_libraries(assembly: &str) -> Vec<&'static str> {
         // The C name, with and without Mach-O/COFF's leading underscore.
-        const BY_PREFIX: &[(&str, &str)] = &[("sqlite3_", "-lsqlite3"), ("SDL_", "-lSDL3")];
+        const BY_PREFIX: &[(&str, &str)] = &[
+            ("sqlite3_", "-lsqlite3"),
+            ("SDL_", "-lSDL3"),
+            ("SSL_", "-lssl"),
+            ("SSL_", "-lcrypto"),
+        ];
         let mut libs: Vec<&'static str> = BY_PREFIX
             .iter()
             .filter(|(prefix, _)| Self::calls_prefix(assembly, prefix))

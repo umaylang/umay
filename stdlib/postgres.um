@@ -172,6 +172,15 @@ impl PgClient {
                         socket_close(&sock)
                         return Option::None
                     }
+                } else if code == 10u32 {
+                    // AuthenticationSASL: start SCRAM-SHA-256 (RFC 5802 / 7677).
+                    if !pg_scram_sha256(&sock, ub, Bytes::from_str(password)) {
+                        dealloc(body)
+                        dealloc(hdr)
+                        socket_close(&sock)
+                        return Option::None
+                    }
+                    authed = true
                 } else {
                     dealloc(body)
                     dealloc(hdr)
@@ -296,6 +305,160 @@ impl PgClient {
         return Option::None
     }
 
+    // Prepares a named statement via the extended query protocol (`'P'` + `'S'`).
+    fn prepare(&self, stmt_name, sql: &str) -> bool {
+        let nb = Bytes::from_str(stmt_name)
+        let sb = Bytes::from_str(sql)
+        let p_body_len = nb.len + 1usize + sb.len + 1usize + 2usize
+        let total = 5usize + p_body_len + 5usize
+        let buf = alloc(total)
+        unsafe { write_byte(buf, 'P' as u8) }
+        pg_write_be32(buf, 1usize, (4usize + p_body_len) as u32)
+        let mut n = pg_put_cstr(buf, 5usize, nb)
+        n = pg_put_cstr(buf, n, sb)
+        unsafe {
+            write_byte((buf as usize + n) as *mut u8, 0u8)
+            write_byte((buf as usize + n + 1usize) as *mut u8, 0u8)
+        }
+        n = n + 2usize
+        // Sync ('S')
+        unsafe { write_byte((buf as usize + n) as *mut u8, 'S' as u8) }
+        pg_write_be32(buf, n + 1usize, 4u32)
+        let sent = socket_write_all(&self.sock, buf as *const u8, total)
+        dealloc(buf)
+        if !sent {
+            return false
+        }
+        let hdr = alloc(5usize)
+        let mut parsed = false
+        let mut ok = true
+        while true {
+            if !pg_read_exact(&self.sock, hdr, 5usize) {
+                dealloc(hdr)
+                return false
+            }
+            let kind = unsafe { read_byte(hdr as *const u8) }
+            let msg_len = pg_read_be32(hdr as *const u8, 1usize) as usize
+            if msg_len < 4usize {
+                dealloc(hdr)
+                return false
+            }
+            let body_len = msg_len - 4usize
+            let body = alloc(body_len + 1usize)
+            if body_len > 0usize && !pg_read_exact(&self.sock, body, body_len) {
+                dealloc(body)
+                dealloc(hdr)
+                return false
+            }
+            if kind == '1' as u8 {
+                parsed = true
+            } else if kind == 'E' as u8 {
+                ok = false
+            } else if kind == 'Z' as u8 {
+                dealloc(body)
+                break
+            }
+            dealloc(body)
+        }
+        dealloc(hdr)
+        return ok && parsed
+    }
+
+    // Executes a previously prepared statement with text parameters via `Bind` + `Execute` + `Sync`.
+    fn query_prepared_first_row(&self, stmt_name: &str, params: *const Bytes, param_count: usize) -> Option<Bytes> {
+        let nb = Bytes::from_str(stmt_name)
+        let mut param_bytes: usize = 0usize
+        let mut pi: usize = 0usize
+        while pi < param_count {
+            let pv = unsafe { *((params as usize + pi * sizeof(Bytes)) as *const Bytes) }
+            param_bytes = param_bytes + 4usize + pv.len
+            pi = pi + 1usize
+        }
+        // Bind body: portal("") + stmt + fmt_count(0) + param_count + params + res_fmt_count(0)
+        let b_body_len = 1usize + nb.len + 1usize + 2usize + 2usize + param_bytes + 2usize
+        // Execute body: portal("") + max_rows(0)
+        let e_body_len = 1usize + 4usize
+        let total = (5usize + b_body_len) + (5usize + e_body_len) + 5usize
+        let buf = alloc(total)
+        unsafe { write_byte(buf, 'B' as u8) }
+        pg_write_be32(buf, 1usize, (4usize + b_body_len) as u32)
+        unsafe { write_byte((buf as usize + 5usize) as *mut u8, 0u8) }
+        let mut n = pg_put_cstr(buf, 6usize, nb)
+        unsafe {
+            write_byte((buf as usize + n) as *mut u8, 0u8)
+            write_byte((buf as usize + n + 1usize) as *mut u8, 0u8)
+            write_byte((buf as usize + n + 2usize) as *mut u8, ((param_count >> 8usize) & 255usize) as u8)
+            write_byte((buf as usize + n + 3usize) as *mut u8, (param_count & 255usize) as u8)
+        }
+        n = n + 4usize
+        pi = 0usize
+        while pi < param_count {
+            let pv = unsafe { *((params as usize + pi * sizeof(Bytes)) as *const Bytes) }
+            pg_write_be32(buf, n, pv.len as u32)
+            n = n + 4usize
+            if pv.len > 0usize {
+                unsafe { copy_bytes(pv.data as *mut u8, (buf as usize + n) as *mut u8, pv.len) }
+                n = n + pv.len
+            }
+            pi = pi + 1usize
+        }
+        unsafe {
+            write_byte((buf as usize + n) as *mut u8, 0u8)
+            write_byte((buf as usize + n + 1usize) as *mut u8, 0u8)
+        }
+        n = n + 2usize
+        // Execute ('E')
+        unsafe { write_byte((buf as usize + n) as *mut u8, 'E' as u8) }
+        pg_write_be32(buf, n + 1usize, (4usize + e_body_len) as u32)
+        unsafe { write_byte((buf as usize + n + 5usize) as *mut u8, 0u8) }
+        pg_write_be32(buf, n + 6usize, 0u32)
+        n = n + 10usize
+        // Sync ('S')
+        unsafe { write_byte((buf as usize + n) as *mut u8, 'S' as u8) }
+        pg_write_be32(buf, n + 1usize, 4u32)
+        let sent = socket_write_all(&self.sock, buf as *const u8, total)
+        dealloc(buf)
+        if !sent {
+            return Option::None
+        }
+        let hdr = alloc(5usize)
+        let mut found = Bytes::from_str("")
+        let mut has_row = false
+        while true {
+            if !pg_read_exact(&self.sock, hdr, 5usize) {
+                dealloc(hdr)
+                return Option::None
+            }
+            let kind = unsafe { read_byte(hdr as *const u8) }
+            let msg_len = pg_read_be32(hdr as *const u8, 1usize) as usize
+            if msg_len < 4usize {
+                dealloc(hdr)
+                return Option::None
+            }
+            let body_len = msg_len - 4usize
+            let body = alloc(body_len + 1usize)
+            if body_len > 0usize && !pg_read_exact(&self.sock, body, body_len) {
+                dealloc(body)
+                dealloc(hdr)
+                return Option::None
+            }
+            if kind == 'D' as u8 && !has_row {
+                found = Bytes::view(body as *const u8, body_len)
+                has_row = true
+            } else if kind == 'Z' as u8 {
+                dealloc(body)
+                break
+            } else {
+                dealloc(body)
+            }
+        }
+        dealloc(hdr)
+        if has_row {
+            return Option::Some(found)
+        }
+        return Option::None
+    }
+
     fn close(self) {
         let term = alloc(5usize)
         unsafe { write_byte(term, 'X' as u8) }
@@ -303,5 +466,351 @@ impl PgClient {
         let _ = socket_write_all(&self.sock, term as *const u8, 5usize)
         dealloc(term)
         socket_close(&self.sock)
+    }
+}
+
+// Standard Base64 decode helper for SCRAM-SHA-256 salt & server signature.
+fn pg_b64_val(c: u8) -> i32 {
+    if c >= 65u8 && c <= 90u8 {
+        return (c - 65u8) as i32
+    }
+    if c >= 97u8 && c <= 122u8 {
+        return (c - 97u8) as i32 + 26
+    }
+    if c >= 48u8 && c <= 57u8 {
+        return (c - 48u8) as i32 + 52
+    }
+    if c == '+' as u8 {
+        return 62
+    }
+    if c == '/' as u8 {
+        return 63
+    }
+    return -1
+}
+
+fn pg_b64_decode(src: Bytes, out: *mut u8) -> i64 {
+    let mut i: usize = 0usize
+    let mut n: usize = 0usize
+    while i + 4usize <= src.len {
+        let v0 = pg_b64_val(src.get(i))
+        let v1 = pg_b64_val(src.get(i + 1usize))
+        if v0 < 0 || v1 < 0 {
+            return -1i64
+        }
+        let c2 = src.get(i + 2usize)
+        let c3 = src.get(i + 3usize)
+        let v2 = if c2 == '=' as u8 { 0 } else { pg_b64_val(c2) }
+        let v3 = if c3 == '=' as u8 { 0 } else { pg_b64_val(c3) }
+        if v2 < 0 || v3 < 0 {
+            return -1i64
+        }
+        let triple = ((v0 as u32) << 18u32) | ((v1 as u32) << 12u32) | ((v2 as u32) << 6u32) | (v3 as u32)
+        unsafe { write_byte((out as usize + n) as *mut u8, ((triple >> 16u32) & 255u32) as u8) }
+        n = n + 1usize
+        if c2 != '=' as u8 {
+            unsafe { write_byte((out as usize + n) as *mut u8, ((triple >> 8u32) & 255u32) as u8) }
+            n = n + 1usize
+        }
+        if c3 != '=' as u8 {
+            unsafe { write_byte((out as usize + n) as *mut u8, (triple & 255u32) as u8) }
+            n = n + 1usize
+        }
+        i = i + 4usize
+    }
+    return n as i64
+}
+
+fn pg_scram_field(msg: Bytes, prefix: &str) -> Option<Bytes> {
+    let pb = Bytes::from_str(prefix)
+    let mut start: usize = 0usize
+    while start < msg.len {
+        let end = match msg.find_byte(',' as u8, start) {
+            Option::Some(c) => c,
+            Option::None => msg.len,
+        }
+        let part = msg.range(start, end)
+        if part.starts_with(pb) {
+            return Option::Some(part.from(pb.len))
+        }
+        if end >= msg.len {
+            break
+        }
+        start = end + 1usize
+    }
+    return Option::None
+}
+
+// Performs RFC 5802 / RFC 7677 SCRAM-SHA-256 authentication on `sock`.
+fn pg_scram_sha256(sock: &Socket, user, password: Bytes) -> bool {
+    // 1. Send SASLInitialResponse ('p') with client-first-message.
+    let c_nonce = random_hex(12usize)
+    let c_bare_buf = alloc(32usize + user.len + c_nonce.len)
+    let mut cb_len = put_text(c_bare_buf, 0usize, Bytes::from_str("n="))
+    cb_len = put_text(c_bare_buf, cb_len, user)
+    cb_len = put_text(c_bare_buf, cb_len, Bytes::from_str(",r="))
+    cb_len = put_text(c_bare_buf, cb_len, c_nonce)
+    let c_bare = Bytes::view(c_bare_buf as *const u8, cb_len)
+    dealloc(c_nonce.data as *mut u8)
+
+    let mech = Bytes::from_str("SCRAM-SHA-256")
+    let c_first_len = 3usize + c_bare.len
+    let p_body_len = mech.len + 1usize + 4usize + c_first_len
+    let p_total = 5usize + p_body_len
+    let pbuf = alloc(p_total)
+    unsafe { write_byte(pbuf, 'p' as u8) }
+    pg_write_be32(pbuf, 1usize, (4usize + p_body_len) as u32)
+    let mut off = pg_put_cstr(pbuf, 5usize, mech)
+    pg_write_be32(pbuf, off, c_first_len as u32)
+    off = off + 4usize
+    off = put_text(pbuf, off, Bytes::from_str("n,,"))
+    let _ = put_text(pbuf, off, c_bare)
+    let sent1 = socket_write_all(sock, pbuf as *const u8, p_total)
+    dealloc(pbuf)
+    if !sent1 {
+        dealloc(c_bare_buf)
+        return false
+    }
+
+    // 2. Read AuthenticationSASLContinue ('R', code 11).
+    let hdr = alloc(5usize)
+    if !pg_read_exact(sock, hdr, 5usize) {
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let kind1 = unsafe { read_byte(hdr as *const u8) }
+    let len1 = pg_read_be32(hdr as *const u8, 1usize) as usize
+    if kind1 != 'R' as u8 || len1 < 8usize {
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let b1_len = len1 - 4usize
+    let b1 = alloc(b1_len + 1usize)
+    if !pg_read_exact(sock, b1, b1_len) || pg_read_be32(b1 as *const u8, 0usize) != 11u32 {
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let s_first = Bytes::view(unsafe { (b1 as usize + 4usize) as *const u8 }, b1_len - 4usize)
+    let Option::Some(r_nonce) = pg_scram_field(s_first, "r=") else {
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let Option::Some(salt_b64) = pg_scram_field(s_first, "s=") else {
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let Option::Some(iter_bytes) = pg_scram_field(s_first, "i=") else {
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let iters = parse_decimal(iter_bytes)
+    if iters < 1i64 {
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let salt_buf = alloc(salt_b64.len + 4usize)
+    let salt_len = pg_b64_decode(salt_b64, salt_buf)
+    if salt_len <= 0i64 {
+        dealloc(salt_buf)
+        dealloc(b1)
+        dealloc(hdr)
+        dealloc(c_bare_buf)
+        return false
+    }
+    let salt = Bytes::view(salt_buf as *const u8, salt_len as usize)
+
+    // 3. Derive keys, ClientProof, and expected ServerSignature.
+    let salted = alloc(32usize)
+    pbkdf2_sha256(&password, &salt, iters as u32, salted, 32usize)
+    dealloc(salt_buf)
+    let salted_b = Bytes::view(salted as *const u8, 32usize)
+
+    let ckey = alloc(32usize)
+    let ckey_label = Bytes::from_str("Client Key")
+    hmac_sha256(&salted_b, &ckey_label, ckey)
+    let ckey_b = Bytes::view(ckey as *const u8, 32usize)
+
+    let stored_key = alloc(32usize)
+    sha256(&ckey_b, stored_key)
+    let stored_b = Bytes::view(stored_key as *const u8, 32usize)
+
+    let skey = alloc(32usize)
+    let skey_label = Bytes::from_str("Server Key")
+    hmac_sha256(&salted_b, &skey_label, skey)
+    let skey_b = Bytes::view(skey as *const u8, 32usize)
+    dealloc(salted)
+
+    let c_final_wo = alloc(16usize + r_nonce.len)
+    let mut cw_len = put_text(c_final_wo, 0usize, Bytes::from_str("c=biws,r="))
+    cw_len = put_text(c_final_wo, cw_len, r_nonce)
+    let c_final_wo_b = Bytes::view(c_final_wo as *const u8, cw_len)
+
+    let auth_buf = alloc(c_bare.len + 1usize + s_first.len + 1usize + c_final_wo_b.len)
+    let mut am_len = put_text(auth_buf, 0usize, c_bare)
+    unsafe { write_byte((auth_buf as usize + am_len) as *mut u8, ',' as u8) }
+    am_len = am_len + 1usize
+    am_len = put_text(auth_buf, am_len, s_first)
+    unsafe { write_byte((auth_buf as usize + am_len) as *mut u8, ',' as u8) }
+    am_len = am_len + 1usize
+    am_len = put_text(auth_buf, am_len, c_final_wo_b)
+    let auth_msg = Bytes::view(auth_buf as *const u8, am_len)
+    dealloc(c_bare_buf)
+    dealloc(b1)
+
+    let csig = alloc(32usize)
+    hmac_sha256(&stored_b, &auth_msg, csig)
+    dealloc(stored_key)
+
+    let proof = alloc(32usize)
+    let mut xi: usize = 0usize
+    while xi < 32usize {
+        let k_byte = unsafe { read_byte((ckey as usize + xi) as *const u8) }
+        let s_byte = unsafe { read_byte((csig as usize + xi) as *const u8) }
+        unsafe { write_byte((proof as usize + xi) as *mut u8, k_byte ^ s_byte) }
+        xi = xi + 1usize
+    }
+    dealloc(ckey)
+    dealloc(csig)
+
+    let ssig = alloc(32usize)
+    hmac_sha256(&skey_b, &auth_msg, ssig)
+    dealloc(skey)
+    dealloc(auth_buf)
+
+    let proof_b = Bytes::view(proof as *const u8, 32usize)
+    let proof_b64 = alloc(48usize)
+    let pb64_len = ws_base64_encode(&proof_b, proof_b64)
+    dealloc(proof)
+
+    let ssig_b = Bytes::view(ssig as *const u8, 32usize)
+    let ssig_b64 = alloc(48usize)
+    let sb64_len = ws_base64_encode(&ssig_b, ssig_b64)
+    dealloc(ssig)
+    let expected_v = Bytes::view(ssig_b64 as *const u8, sb64_len)
+
+    // 4. Send SASLResponse ('p') with client-final-message.
+    let cf_len = c_final_wo_b.len + 3usize + pb64_len
+    let r2_total = 5usize + cf_len
+    let r2 = alloc(r2_total)
+    unsafe { write_byte(r2, 'p' as u8) }
+    pg_write_be32(r2, 1usize, (4usize + cf_len) as u32)
+    let mut r2o = put_text(r2, 5usize, c_final_wo_b)
+    r2o = put_text(r2, r2o, Bytes::from_str(",p="))
+    let _ = put_text(r2, r2o, Bytes::view(proof_b64 as *const u8, pb64_len))
+    dealloc(c_final_wo)
+    dealloc(proof_b64)
+    let sent2 = socket_write_all(sock, r2 as *const u8, r2_total)
+    dealloc(r2)
+    if !sent2 {
+        dealloc(ssig_b64)
+        dealloc(hdr)
+        return false
+    }
+
+    // 5. Read AuthenticationSASLFinal ('R', code 12) and verify ServerSignature (`v=`).
+    if !pg_read_exact(sock, hdr, 5usize) {
+        dealloc(ssig_b64)
+        dealloc(hdr)
+        return false
+    }
+    let kind2 = unsafe { read_byte(hdr as *const u8) }
+    let len2 = pg_read_be32(hdr as *const u8, 1usize) as usize
+    dealloc(hdr)
+    if kind2 != 'R' as u8 || len2 < 8usize {
+        dealloc(ssig_b64)
+        return false
+    }
+    let b2_len = len2 - 4usize
+    let b2 = alloc(b2_len + 1usize)
+    if !pg_read_exact(sock, b2, b2_len) || pg_read_be32(b2 as *const u8, 0usize) != 12u32 {
+        dealloc(b2)
+        dealloc(ssig_b64)
+        return false
+    }
+    let s_final = Bytes::view(unsafe { (b2 as usize + 4usize) as *const u8 }, b2_len - 4usize)
+    let Option::Some(got_v) = pg_scram_field(s_final, "v=") else {
+        dealloc(b2)
+        dealloc(ssig_b64)
+        return false
+    }
+    let verified = constant_time_equals(&got_v, &expected_v)
+    dealloc(b2)
+    dealloc(ssig_b64)
+    return verified
+}
+
+// Simple PostgreSQL connection pool holding idle `PgClient` handles.
+struct PgPool {
+    ip: &str,
+    port: u16,
+    user: &str,
+    password: &str,
+    database: &str,
+    max_size: usize,
+    idle: *mut u8,
+    idle_len: usize,
+}
+
+impl PgPool {
+    fn new(ip: &str, port: u16, user, password, database: &str, max_size: usize) -> PgPool {
+        let cap = if max_size == 0usize { 8usize } else { max_size }
+        return PgPool {
+            ip,
+            port,
+            user,
+            password,
+            database,
+            max_size: cap,
+            idle: alloc(cap * sizeof(PgClient)),
+            idle_len: 0usize,
+        }
+    }
+
+    fn idle_count(&self) -> usize = self.idle_len
+
+    fn acquire(&mut self) -> Option<PgClient> {
+        if self.idle_len > 0usize {
+            self.idle_len = self.idle_len - 1usize
+            let elem = sizeof(PgClient)
+            let conn = unsafe { *((self.idle as usize + self.idle_len * elem) as *const PgClient) }
+            return Option::Some(conn)
+        }
+        return PgClient::connect_with_password(self.ip, self.port, self.user, self.password, self.database)
+    }
+
+    fn release_conn(&mut self, conn: PgClient) {
+        if self.idle_len < self.max_size {
+            let elem = sizeof(PgClient)
+            unsafe {
+                let wptr = (self.idle as usize + self.idle_len * elem) as *mut PgClient
+                *wptr = conn
+            }
+            self.idle_len = self.idle_len + 1usize
+        } else {
+            conn.close()
+        }
+    }
+
+    fn close(self) {
+        let elem = sizeof(PgClient)
+        let mut i: usize = 0usize
+        while i < self.idle_len {
+            let conn = unsafe { *((self.idle as usize + i * elem) as *const PgClient) }
+            conn.close()
+            i = i + 1usize
+        }
+        dealloc(self.idle)
     }
 }

@@ -186,6 +186,63 @@ fn main() -> i32 {
 }
 
 #[test]
+fn ecosystem_modules_check_cleanly() {
+    let src = r#"
+fn traced(c: &mut GinContext) {
+    let _ = c.get_str("trace_id")
+    c.json_ok("ok")
+}
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.use_mw(gin_mw_trace)
+    app.get("/t", traced)
+    let _ = app.handle_raw(Bytes::from_str("GET /t HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    app.release()
+
+    let req = parse_request(Bytes::from_str("POST /up HTTP/1.1\r\nContent-Type: multipart/form-data; boundary=b\r\n\r\n"))
+    let _ = multipart_count(&req)
+    let _ = multipart_file(&req, "f")
+
+    let _ = h2_is_preface(h2_preface())
+    let _ = h2_decode_frame(h2_encode_data(1u32, Bytes::from_str("hi"), true))
+    let _ = h2_encode_settings_empty()
+    let _ = h2_encode_settings_ack()
+    let _ = h2_encode_ping_ack(Bytes::from_str("12345678"))
+    let _ = h2_encode_window_update(0u32, 65535u32)
+    let _ = h2_encode_goaway(1u32, 0u32)
+
+    let empty = Bytes::from_str("")
+    let _ = s3_sha256_hex(&empty)
+    let sk = s3_sigv4_signing_key("secret", "20261219", "us-east-1", "s3")
+    let _ = s3_sigv4_signature(&sk, &empty)
+    let _ = s3_authorization_header("AKIA", "scope", "host", "sig")
+
+    let k1 = kafka_encode_api_versions_req(1u32, "umay")
+    let _ = kafka_read_correlation_id(&k1)
+    let _ = kafka_encode_produce_req(2u32, "umay", "t", 0u32, empty)
+
+    let gm = grpc_encode_message(false, Bytes::from_str("p"))
+    let _ = grpc_decode_message(gm)
+    let _ = grpc_is_request(&req)
+
+    let mut pool = PgPool::new("127.0.0.1", 5432u16, "u", "p", "db", 2usize)
+    let Option::Some(pg) = pool.acquire() else {
+        pool.close()
+        return 0
+    }
+    let _ = pg.prepare("s", "SELECT 1")
+    let params: [Bytes; 1] = [Bytes::from_str("1")]
+    let _ = pg.query_prepared_first_row("s", params as *const Bytes, 1usize)
+    pool.release_conn(pg)
+    pool.close()
+    return 0
+}
+"#;
+    check_clean("ecosystem.um", src);
+}
+
+#[test]
 fn redis_and_postgres_clients_check_cleanly() {
     let src = r#"
 fn main() -> i32 {

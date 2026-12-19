@@ -9,6 +9,7 @@
 // outlive every `Bytes` made from it.
 
 // An address and a length. Copying one copies the borrow, not the buffer.
+# [derive(Copy)]
 struct Bytes {
     data: *const u8,
     len: usize,

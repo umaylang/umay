@@ -1,0 +1,84 @@
+// OpenTelemetry / W3C Trace Context (`traceparent`) utilities in pure UMAY.
+
+struct OtelTrace {
+    version: Bytes,
+    trace_id: Bytes,
+    span_id: Bytes,
+    flags: Bytes,
+}
+
+// Parses `00-<32-hex trace_id>-<16-hex span_id>-<2-hex flags>`.
+fn otel_parse_traceparent(header: Bytes) -> Option<OtelTrace> {
+    let t = trim(header)
+    if t.len != 55usize {
+        return Option::None
+    }
+    if t.get(2usize) != '-' as u8 || t.get(35usize) != '-' as u8 || t.get(52usize) != '-' as u8 {
+        return Option::None
+    }
+    return Option::Some(OtelTrace {
+        version: t.range(0usize, 2usize),
+        trace_id: t.range(3usize, 35usize),
+        span_id: t.range(36usize, 52usize),
+        flags: t.range(53usize, 55usize),
+    })
+}
+
+// Generates a fresh random W3C `traceparent` header value (55 bytes).
+fn otel_new_traceparent() -> Bytes {
+    let tid = random_hex(16usize)
+    let sid = random_hex(8usize)
+    let buf = alloc(56usize)
+    let mut n = put_text(buf, 0usize, Bytes::from_str("00-"))
+    n = put_text(buf, n, tid)
+    n = put_text(buf, n, Bytes::from_str("-"))
+    n = put_text(buf, n, sid)
+    n = put_text(buf, n, Bytes::from_str("-01"))
+    unsafe { write_byte((buf as usize + n) as *mut u8, 0u8) }
+    dealloc(tid.data as *mut u8)
+    dealloc(sid.data as *mut u8)
+    return Bytes::view(buf as *const u8, n)
+}
+
+// Formats an OTLP-style JSON span object for export or structured logging.
+fn otel_span_json(name, trace_id, span_id: Bytes, status_code, duration_ms: i64) -> Bytes {
+    let j = JsonOut::new()
+        .begin_object()
+        .key("name")
+        .string(name)
+        .key("traceId")
+        .string(trace_id)
+        .key("spanId")
+        .string(span_id)
+        .key("status")
+        .int(status_code)
+        .key("durationMs")
+        .int(duration_ms)
+        .end_object()
+    return j.bytes()
+}
+
+// Gin onion middleware: propagates incoming W3C `traceparent` or creates a new
+// one, stores `trace_id`/`span_id` on `GinContext`, and echoes `traceparent`
+// on the HTTP response.
+fn gin_mw_trace(c: &mut GinContext) {
+    let tp = match c.header("traceparent") {
+        Option::Some(existing) => {
+            if otel_parse_traceparent(existing).is_some() {
+                existing
+            } else {
+                otel_new_traceparent()
+            }
+        }
+        Option::None => otel_new_traceparent(),
+    }
+    match otel_parse_traceparent(tp) {
+        Option::Some(parsed) => {
+            c.set_str("trace_id", parsed.trace_id)
+            c.set_str("span_id", parsed.span_id)
+        }
+        Option::None => {}
+    }
+    c.set_header("traceparent", tp)
+    c.next()
+}
