@@ -119,6 +119,20 @@ pub static EXPLAIN: &[ExplainEntry] = &[
     ),
     e("E0114", "expected a generic parameter name", "Generic parameters are identifiers inside `<...>`.", None),
     e("E0115", "malformed generic parameter list", "The list opened with `<` must be closed with `>`.", None),
+    e(
+        "E0116",
+        "required parameter follows a parameter with a default value",
+        "Parameters with default values must appear at the end of a parameter list so positional \
+         calls remain unambiguous.",
+        Some("fn connect(host: str, port: i64 = 5432, tls: bool = true) -> bool"),
+    ),
+    e(
+        "E0117",
+        "invalid named or default argument at call site",
+        "Named arguments (`name = value`) must match a declared parameter, appear only once, \
+         follow all positional arguments, and leave no required parameter omitted.",
+        Some("connect(\"localhost\", tls = false)"),
+    ),
     e("E0120", "expected `[` after `#`", "Attributes are written `#[name]` or `#[name(arg, ...)]`.", Some("#[inline]\nfn f() { }")),
     e("E0121", "expected an attribute name", "The attribute name follows `#[` directly and is an identifier.", Some("#[inline]")),
     e("E0122", "unexpected token in attribute arguments", "Attribute arguments are plain identifiers, integers or string literals.", Some("#[link(\"m\")]")),
@@ -712,6 +726,21 @@ pub static EXPLAIN: &[ExplainEntry] = &[
         "The constant arguments passed to this call statically violate one of the callee's \
          `requires { ... }` preconditions, so the call will always panic at runtime.",
         Some("fn divide(a, b: i64) -> i64 requires { b != 0i64 } = a / b\nlet _ = divide(10i64, 0i64)"),
+    ),
+    e(
+        "W0106",
+        "division or remainder by constant zero",
+        "The verifier proved that the divisor of `/` or `%` evaluates to `0` on this path, \
+         which traps or invokes undefined behavior at runtime. Guard the divisor with `if d != 0` \
+         or a `requires { d != 0 }` contract.",
+        Some("let d = 0i64\nlet q = 10i64 / d   // W0106"),
+    ),
+    e(
+        "W0107",
+        "static array index is out of bounds",
+        "The verifier proved that the index into a fixed-size array literal is negative or at \
+         least the array's length, so the access is guaranteed to go out of bounds.",
+        Some("let arr = [1, 2, 3]\nlet x = arr[5]   // W0107"),
     ),
     // ---- lint -------------------------------------------------------------
     e(

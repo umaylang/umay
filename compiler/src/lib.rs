@@ -23,6 +23,7 @@ pub mod build;
 pub mod cache;
 pub mod codegen;
 pub mod borrowck;
+pub mod contract_verify;
 pub mod diagnostics;
 pub mod drop_elab;
 pub mod dyn_drop;
@@ -297,7 +298,22 @@ pub fn check_source(name: &str, text: &str) -> (Diagnostics, SourceMap) {
 pub fn analyze_source(name: &str, text: &str) -> (Diagnostics, SourceMap) {
     let mut map = SourceMap::new();
     let id = map.add(name, text);
-    let out = parse_file(&map, id);
+    let (tokens, lex_errors) = lexer::tokenize(map.file(id).src(), id);
+    let mut prep = preprocess(tokens, lex_errors, &map, id);
+    let expanded_text = prep.expanded_text.take();
+    let span_map = std::mem::take(&mut prep.span_map);
+    if prep.file != id && !prep.expansion_diags.iter().any(|d| d.severity == diagnostics::Severity::Error) {
+        if let Some(src) = &expanded_text {
+            let registered = map.add(format!("<expanded:{name}>"), src.clone());
+            debug_assert_eq!(registered, prep.file);
+        }
+    }
+    let parsed = parser::parse(prep.tokens, prep.lex_errors, prep.file);
+    let mut diagnostics = finalize_diagnostics(prep.expansion_diags, parsed.diagnostics);
+    if !span_map.is_empty() {
+        diagnostics = remap_diagnostics_spans(diagnostics, &span_map);
+    }
+    let out = FrontendOutput { program: parsed.program, diagnostics };
     let mut diagnostics = out.diagnostics;
     if diagnostics.has_errors() {
         return (diagnostics, map);
@@ -326,6 +342,9 @@ pub fn analyze_source(name: &str, text: &str) -> (Diagnostics, SourceMap) {
 
     let mut sema = sema::analyze(&program, &map);
     append_all(&mut diagnostics, &sema.diagnostics);
+    if !span_map.is_empty() {
+        diagnostics = remap_diagnostics_spans(diagnostics, &span_map);
+    }
     drop_prelude_warnings(&mut diagnostics, &map);
     diagnostics.sort();
     if diagnostics.has_errors() {
@@ -343,9 +362,37 @@ pub fn analyze_source(name: &str, text: &str) -> (Diagnostics, SourceMap) {
     drop_elab::elaborate(&mut lowered.program, &sema.types);
     let ownership = ownership::check_program(&lowered.program, &sema.types);
     append_all(&mut diagnostics, &ownership);
+    if !span_map.is_empty() {
+        diagnostics = remap_diagnostics_spans(diagnostics, &span_map);
+    }
     drop_prelude_warnings(&mut diagnostics, &map);
     diagnostics.sort();
     (diagnostics, map)
+}
+
+/// Remaps diagnostic spans produced inside macro-expanded text back to their
+/// originating invocation span in the user's source file.
+fn remap_diagnostics_spans(diagnostics: Diagnostics, span_map: &[(Span, Span)]) -> Diagnostics {
+    let remap_one = |s: Span| -> Span {
+        for (gen_sp, inv_sp) in span_map {
+            if s.file == gen_sp.file && s.start >= gen_sp.start && s.end <= gen_sp.end {
+                return *inv_sp;
+            }
+        }
+        s
+    };
+    let mut out = Diagnostics::new();
+    for mut d in diagnostics.into_items() {
+        d.span = d.span.map(remap_one);
+        for label in &mut d.labels {
+            label.span = remap_one(label.span);
+        }
+        for sug in &mut d.suggestions {
+            sug.span = remap_one(sug.span);
+        }
+        out.push(d);
+    }
+    out
 }
 
 /// Appends diagnostics, filling in the explanation text from the database.
@@ -705,6 +752,7 @@ fn codegen_source_impl(
     // Owning `dyn` values are dropped through their vtable's deallocation
     // slot (ADR 0018). Rewrite those drops before optimisation sees them.
     dyn_drop::rewrite_owned_dyn_drops(&mut lowered.program, &mut sema.types, &sema.hir);
+    dyn_drop::rewrite_user_drops(&mut lowered.program, &mut sema.types, &sema.hir);
 
     opt::optimize(&mut lowered.program, &sema.types, level);
 

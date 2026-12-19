@@ -106,6 +106,7 @@ OPTIONS:
     --format human|json    Diagnostic output format (default: human)
     --color auto|always|never
     --explain              Include the full explanation under each diagnostic
+    --verify-contracts     Run static div-by-zero & array-bounds verification (W0106/W0107)
     -O0 .. -O3             Optimisation level for build, run and asm (-O = -O2)
     --target <triple>      Build for another system (x86_64-unknown-linux-gnu,
                            x86_64-apple-darwin, x86_64-pc-windows-gnu,
@@ -136,6 +137,8 @@ struct Options {
     /// inspect it -- asks for this instead of `build`, so that producing an object
     /// is a success and not the half of a build that could not finish.
     emit_object_only: bool,
+    /// Run bounded static contract/safety verification (`W0106`/`W0107`).
+    verify_contracts: bool,
     files: Vec<String>,
 }
 
@@ -148,6 +151,7 @@ impl Default for Options {
             opt_level: umayc::opt::OptLevel::O0,
             target: None,
             emit_object_only: false,
+            verify_contracts: false,
             files: Vec::new(),
         }
     }
@@ -186,6 +190,9 @@ fn parse_options(args: &[String]) -> Result<Options, (u8, String)> {
             // `--target <triple>`: compile for a named system. A triple the
             // backend cannot produce is refused here, before any work is done,
             // rather than at the linker.
+            "--verify-contracts" => {
+                opts.verify_contracts = true;
+            }
             "--target" => {
                 i += 1;
                 let name = match args.get(i) {
@@ -481,7 +488,13 @@ fn cmd_check(args: &[String]) -> u8 {
                 continue;
             }
         };
-        let (diags, map) = umayc::analyze_source(path.to_string_lossy().as_ref(), &text);
+        let (mut diags, map) = umayc::analyze_source(path.to_string_lossy().as_ref(), &text);
+        if opts.verify_contracts {
+            let (parsed, _pmap) = umayc::parse_source(path.to_string_lossy().as_ref(), &text);
+            for d in umayc::contract_verify::verify_program(&parsed.program) {
+                diags.push(d);
+            }
+        }
         if diags.has_errors() {
             any_error = true;
         }
@@ -1124,7 +1137,7 @@ fn run_test_file(file: &str, filter: Option<&str>) -> u8 {
                     eprintln!("umay: test function `{}` must take no parameters", f.name);
                     return exit::USAGE;
                 }
-                if filter.is_none_or(|sub| f.name.contains(sub)) {
+                if filter.map_or(true, |sub| f.name.contains(sub)) {
                     tests.push(f.name.clone());
                 }
             }

@@ -611,15 +611,14 @@ fn parse_constant(s: &str, strings: &mut Vec<String>, n: usize) -> Result<Consta
         }
         return Err(ParseError { line: n, message: format!("bad character constant `{s}`") });
     }
-    if s.starts_with('"') {
+    if let Some(after_open) = s.strip_prefix('"') {
         // `"text"#3`
-        let end = s[1..]
+        let end = after_open
             .rfind('"')
-            .map(|i| i + 1)
             .ok_or_else(|| ParseError { line: n, message: "unterminated string".into() })?;
-        let text: String = unescape(&s[1..end]);
+        let text: String = unescape(&after_open[..end]);
         strings.push(text);
-        let id: u32 = s[end + 1..]
+        let id: u32 = after_open[end + 1..]
             .trim_start_matches('#')
             .parse()
             .map_err(|_| ParseError { line: n, message: "bad string id".into() })?;

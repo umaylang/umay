@@ -1147,7 +1147,6 @@ fn remap_rvalue(rv: &mut Rvalue, local_off: u32) {
             }
         }
         Rvalue::Repeat { operand, .. } => remap_operand(operand, local_off),
-        _ => {}
     }
 }
 
