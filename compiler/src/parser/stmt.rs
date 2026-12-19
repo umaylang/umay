@@ -206,6 +206,13 @@ impl Parser {
                 let end = self.prev_span();
                 let_stmt.span = start.to(end);
                 let span = start.to(end);
+                if let Some(else_block) = let_stmt.else_block.take() {
+                    if let Some(init) = let_stmt.init.take() {
+                        let_stmt = desugar_let_else(let_stmt, Box::new(init), else_block);
+                    } else {
+                        let_stmt.else_block = Some(else_block);
+                    }
+                }
                 Some((Stmt { kind: StmtKind::Let(let_stmt), span }, semi))
             }
             TokenKind::Keyword(Keyword::Fn)
@@ -262,4 +269,126 @@ impl Parser {
         }
         Some(LetStmt { mutable, pattern, ty, init, else_block, span: start.to(end) })
     }
+}
+
+/// Collects every identifier bound by `pattern` in left-to-right order.
+fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<(String, crate::source::Span)>) {
+    match &pattern.kind {
+        PatternKind::Binding { name, .. } if name != "_" => {
+            out.push((name.clone(), pattern.span));
+        }
+        PatternKind::Tuple(items) => {
+            for item in items {
+                collect_pattern_bindings(item, out);
+            }
+        }
+        PatternKind::Struct { fields, .. } => {
+            for field in fields {
+                match &field.pattern {
+                    Some(p) => collect_pattern_bindings(p, out),
+                    None => out.push((field.name.clone(), field.span)),
+                }
+            }
+        }
+        PatternKind::Variant { kind, .. } => match kind {
+            VariantPatternKind::Unit => {}
+            VariantPatternKind::Tuple(items) => {
+                for item in items {
+                    collect_pattern_bindings(item, out);
+                }
+            }
+            VariantPatternKind::Struct { fields, .. } => {
+                for field in fields {
+                    match &field.pattern {
+                        Some(p) => collect_pattern_bindings(p, out),
+                        None => out.push((field.name.clone(), field.span)),
+                    }
+                }
+            }
+        },
+        PatternKind::Slice { elems, .. } => {
+            for e in elems {
+                collect_pattern_bindings(e, out);
+            }
+        }
+        PatternKind::Or(alts) => {
+            if let Some(first) = alts.first() {
+                collect_pattern_bindings(first, out);
+            }
+        }
+        PatternKind::Binding { .. } | PatternKind::Literal(_) | PatternKind::Range { .. } => {}
+    }
+}
+
+/// Desugars `let PAT = INIT else { ELSE }` into:
+/// `let (b1, ...) = match INIT { PAT => (b1, ...), _ => { ELSE } }`
+fn desugar_let_else(mut let_stmt: LetStmt, init: Box<Expr>, else_block: Block) -> LetStmt {
+    let span = let_stmt.span;
+    let mut bindings = Vec::new();
+    collect_pattern_bindings(&let_stmt.pattern, &mut bindings);
+
+    let wildcard = |sp| Pattern {
+        kind: PatternKind::Binding { name: "_".into(), mutable: false, by_ref: None },
+        span: sp,
+    };
+    let (outer_pat, ok_body) = match bindings.len() {
+        0 => (
+            wildcard(span),
+            Expr { kind: ExprKind::Tuple { elems: Vec::new() }, span },
+        ),
+        1 => {
+            let (name, bspan) = bindings[0].clone();
+            (
+                Pattern {
+                    kind: PatternKind::Binding { name: name.clone(), mutable: let_stmt.mutable, by_ref: None },
+                    span: bspan,
+                },
+                Expr { kind: ExprKind::Ident(name), span: bspan },
+            )
+        }
+        _ => {
+            let pat_items = bindings
+                .iter()
+                .map(|(n, sp)| Pattern {
+                    kind: PatternKind::Binding { name: n.clone(), mutable: let_stmt.mutable, by_ref: None },
+                    span: *sp,
+                })
+                .collect();
+            let expr_items = bindings
+                .iter()
+                .map(|(n, sp)| Expr { kind: ExprKind::Ident(n.clone()), span: *sp })
+                .collect();
+            (
+                Pattern { kind: PatternKind::Tuple(pat_items), span },
+                Expr { kind: ExprKind::Tuple { elems: expr_items }, span },
+            )
+        }
+    };
+
+    let else_span = else_block.span;
+    let match_expr = Expr {
+        kind: ExprKind::Match {
+            scrutinee: init,
+            arms: vec![
+                MatchArm {
+                    pattern: let_stmt.pattern,
+                    guard: None,
+                    body: ok_body,
+                    span,
+                },
+                MatchArm {
+                    pattern: wildcard(else_span),
+                    guard: None,
+                    body: Expr { kind: ExprKind::Block(else_block), span: else_span },
+                    span: else_span,
+                },
+            ],
+        },
+        span,
+    };
+
+    let_stmt.pattern = outer_pat;
+    let_stmt.init = Some(match_expr);
+    let_stmt.else_block = None;
+    let_stmt
 }

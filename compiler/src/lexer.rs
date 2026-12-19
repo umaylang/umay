@@ -105,6 +105,7 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 '"' => self.string(start),
+                'r' if matches!(self.peek2(), Some('"') | Some('#')) => self.raw_string(start),
                 '\'' => self.char(start),
                 c if c.is_ascii_digit() => self.number(start),
                 c if is_ident_start(c) => self.ident_or_keyword(start),
@@ -145,6 +146,50 @@ impl<'a> Lexer<'a> {
             }
         }
         self.error("E0004", "unterminated block comment", start);
+    }
+
+    /// Lexes a raw non-interpolated string: `r"..."` or `r#"..."#`.
+    /// No escape sequences and no `{...}` interpolation are processed, so JSON,
+    /// regexes, and SQL strings can be written verbatim.
+    fn raw_string(&mut self, start: usize) {
+        self.bump(); // consume `r`
+        let mut hashes = 0usize;
+        while self.peek() == Some('#') {
+            self.bump();
+            hashes += 1;
+        }
+        if self.bump() != Some('"') {
+            self.error("E0002", "expected `\"` to start raw string literal", start);
+            return;
+        }
+        let body_start = self.pos;
+        loop {
+            match self.peek() {
+                None => {
+                    self.error("E0002", "unterminated raw string literal", start);
+                    let text = self.src[body_start..self.pos].to_string();
+                    self.push(TokenKind::Str(text), start);
+                    return;
+                }
+                Some('"') => {
+                    let end = self.pos;
+                    self.bump(); // consume `"`
+                    let mut matched = 0usize;
+                    while matched < hashes && self.peek() == Some('#') {
+                        self.bump();
+                        matched += 1;
+                    }
+                    if matched == hashes {
+                        let text = self.src[body_start..end].to_string();
+                        self.push(TokenKind::Str(text), start);
+                        return;
+                    }
+                }
+                Some(_) => {
+                    self.bump();
+                }
+            }
+        }
     }
 
     fn string(&mut self, start: usize) {

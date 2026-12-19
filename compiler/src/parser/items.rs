@@ -1206,10 +1206,126 @@ impl Parser {
 }
 
 /// A `derive` with only implemented traits is a real attribute, not a stub.
-/// Only `Copy` has semantic effect today; there are no `Send`/`Sync` traits in
-/// the UMAY source language, so they are deliberately not recognised here.
+/// `Copy` marks value-copy types; `Json` synthesizes `to_json` / `from_json`.
 fn recognized_derive(attr: &Attribute) -> bool {
-    attr.name == "derive" && !attr.args.is_empty() && attr.args.iter().all(|a| a == "Copy")
+    attr.name == "derive"
+        && !attr.args.is_empty()
+        && attr.args.iter().all(|a| a == "Copy" || a == "Json")
+}
+
+/// Returns the simple type name for a struct field used by `#[derive(Json)]`.
+fn json_field_type_info(ty: &TypeExpr) -> Option<(&'static str, String)> {
+    match ty {
+        TypeExpr::Path(p) if p.segments.len() == 1 && p.segments[0].args.is_empty() => {
+            let name = p.segments[0].name.as_str();
+            match name {
+                "Bytes" => Some(("bytes", name.to_string())),
+                "bool" => Some(("bool", name.to_string())),
+                "i64" => Some(("i64", name.to_string())),
+                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "usize" | "isize" => {
+                    Some(("int_cast", name.to_string()))
+                }
+                _ => Some(("struct", name.to_string())),
+            }
+        }
+        TypeExpr::Ref { mutable: false, inner, .. } => match inner.as_ref() {
+            TypeExpr::Path(p) if p.segments.len() == 1 && p.segments[0].name == "str" => {
+                Some(("str", "str".to_string()))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Synthesizes `impl Name { fn to_json(&self) -> Bytes ... fn from_json(doc: &Bytes) -> Option<Name> ... }`
+/// for a struct decorated with `#[derive(Json)]`.
+fn synthesize_derive_json(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(Json)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut to_body = String::from("let mut out = JsonOut::new().begin_object()\n");
+    let mut from_body = String::new();
+    let mut field_names = Vec::new();
+    for field in &s.fields {
+        let Some((kind, ty_name)) = json_field_type_info(&field.ty) else {
+            p.diagnostics.push(
+                Diagnostic::error(
+                    "E0115",
+                    format!("`#[derive(Json)]` cannot serialize field `{}` of `{}`", field.name, s.name),
+                )
+                .at(field.ty.span())
+                .with_cause("supported field types are `Bytes`, `&str`, `bool`, integer primitives, and nested `#[derive(Json)]` structs"),
+            );
+            return None;
+        };
+        let fname = &field.name;
+        field_names.push(fname.clone());
+        match kind {
+            "bytes" => {
+                to_body.push_str(&format!("out = out.key(\"{fname}\").string(self.{fname})\n"));
+                from_body.push_str(&format!(
+                    "let {fname} = match json_get(body, \"{fname}\") {{ Json::Text(v) => v, _ => return Option::None }}\n"
+                ));
+            }
+            "str" => {
+                p.diagnostics.push(
+                    Diagnostic::error(
+                        "E0115",
+                        format!("`#[derive(Json)]` field `{fname}` uses `&str`; use `Bytes` for `from_json`"),
+                    )
+                    .at(field.ty.span()),
+                );
+                return None;
+            }
+            "bool" => {
+                to_body.push_str(&format!("out = out.key(\"{fname}\").boolean(self.{fname})\n"));
+                from_body.push_str(&format!(
+                    "let {fname} = match json_get(body, \"{fname}\") {{ Json::Bool(v) => v, _ => return Option::None }}\n"
+                ));
+            }
+            "i64" => {
+                to_body.push_str(&format!("out = out.key(\"{fname}\").int(self.{fname})\n"));
+                from_body.push_str(&format!(
+                    "let {fname} = match json_get(body, \"{fname}\") {{ Json::Number(v) => json_number_as_i64(v), _ => return Option::None }}\n"
+                ));
+            }
+            "int_cast" => {
+                to_body.push_str(&format!("out = out.key(\"{fname}\").int(self.{fname} as i64)\n"));
+                from_body.push_str(&format!(
+                    "let {fname} = match json_get(body, \"{fname}\") {{ Json::Number(v) => json_number_as_i64(v) as {ty_name}, _ => return Option::None }}\n"
+                ));
+            }
+            _ => {
+                to_body.push_str(&format!("out = out.key(\"{fname}\").json(self.{fname}.to_json())\n"));
+                from_body.push_str(&format!(
+                    "let {fname} = match json_get(body, \"{fname}\") {{ Json::Object(v) => match {ty_name}::from_json_object(&v) {{ Option::Some(x) => x, _ => return Option::None }}, _ => return Option::None }}\n"
+                ));
+            }
+        }
+    }
+    to_body.push_str("out = out.end_object()\nreturn out.bytes()\n");
+    let ctor_fields = field_names.join(", ");
+    let sname = &s.name;
+    from_body.push_str(&format!("return Option::Some({sname} {{ {ctor_fields} }})\n"));
+
+    let src = format!(
+        "impl {sname} {{\n    fn to_json(&self) -> Bytes {{\n{to_body}    }}\n    fn from_json_object(body: &Bytes) -> Option<{sname}> {{\n{from_body}    }}\n    fn from_json(doc: &Bytes) -> Option<{sname}> {{\n        return match json_parse(doc) {{\n            Json::Object(body) => {sname}::from_json_object(&body),\n            _ => Option::None,\n        }}\n    }}\n}}\n"
+    );
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Attaches attributes and visibility onto an item. Visibility is kept so that
@@ -1235,8 +1351,16 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             f.is_pub = pub_keyword;
         }
         Item::Struct(s) => {
+            let wants_json = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Json"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
+            if wants_json {
+                if let Some(impl_item) = synthesize_derive_json(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
         }
         Item::Enum(e) => {
             e.attrs = attrs;
