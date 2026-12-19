@@ -67,7 +67,8 @@ pub enum TokenKind {
     Percent,      // %
     Caret,        // ^
     Bang,         // !
-    Question,     // ?
+    Question,         // ?
+    QuestionQuestion, // ??
     Eq,           // =
     EqEq,         // ==
     Ne,           // !=
@@ -367,6 +368,7 @@ impl TokenKind {
             TokenKind::Caret => "^",
             TokenKind::Bang => "!",
             TokenKind::Question => "?",
+            TokenKind::QuestionQuestion => "??",
             TokenKind::Eq => "=",
             TokenKind::EqEq => "==",
             TokenKind::Ne => "!=",

@@ -1351,7 +1351,7 @@ impl<'a> Checker<'a> {
             fcx.declare_param(&name, ty, p.name_span, false);
         }
         fcx.ret_ty = declared_ret;
-        let block = fcx.check_block(&body);
+        let block = fcx.check_block_hinted(&body, Some(declared_ret));
         let block_ty = fcx.block_ty(&block);
 
         // For `-> impl Trait`, the body supplies the hidden type. A tail

@@ -37,6 +37,9 @@ impl Parser {
                 }
             }
         }
+        if !self.fn_defaults.is_empty() {
+            desugar_default_and_named_calls(self, &mut items);
+        }
         if !self.fn_contracts.is_empty() {
             check_static_contract_calls(self, &items);
         }
@@ -479,6 +482,8 @@ impl Parser {
         let generics = self.parse_generic_params();
         let mut self_param = None;
         let mut params = Vec::new();
+        let mut param_defaults: Vec<(String, Option<Expr>)> = Vec::new();
+        let mut seen_default = false;
         let mut variadic = false;
         if self.eat(&TokenKind::LParen) {
             if !self.at(&TokenKind::RParen) {
@@ -512,7 +517,40 @@ impl Parser {
                         self_param = Some(SelfParam { mutable: false, by_ref: Some(false), span: sp });
                     } else {
                         let before = params.len();
-                        params.extend(self.parse_param_group());
+                        let group = self.parse_param_group();
+                        if group.is_empty() {
+                            break;
+                        }
+                        let default_expr = if self.eat(&TokenKind::Eq) {
+                            Some(self.parse_expr())
+                        } else {
+                            None
+                        };
+                        let g_len = group.len();
+                        for (gi, p) in group.into_iter().enumerate() {
+                            let def = if gi + 1 == g_len {
+                                default_expr.clone()
+                            } else {
+                                None
+                            };
+                            if def.is_some() {
+                                seen_default = true;
+                            } else if seen_default {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0116",
+                                        format!(
+                                            "required parameter `{}` cannot follow a parameter with a default value",
+                                            p.name.as_deref().unwrap_or("_")
+                                        ),
+                                    )
+                                    .at(p.span)
+                                    .with_cause("default parameters must be trailing"),
+                                );
+                            }
+                            param_defaults.push((p.name.clone().unwrap_or_default(), def));
+                            params.push(p);
+                        }
                         if params.len() == before {
                             break;
                         }
@@ -560,7 +598,10 @@ impl Parser {
         } else {
             None
         };
-        if !method && !requires.is_empty() {
+        if param_defaults.iter().any(|(_, d)| d.is_some()) {
+            self.fn_defaults.insert(name.clone(), param_defaults);
+        }
+        if !requires.is_empty() {
             let pnames: Vec<String> = params.iter().map(|p| p.name.clone().unwrap_or_default()).collect();
             self.fn_contracts.insert(name.clone(), (pnames, requires.clone()));
         }
@@ -1256,7 +1297,54 @@ fn recognized_derive(attr: &Attribute) -> bool {
                     || a == "PartialEq"
                     || a == "Clone"
                     || a == "Hash"
+                    || a == "Debug"
             }))
+}
+
+/// Synthesizes `impl Name { pub fn debug_bytes(&self) -> Bytes { ... } }` for `#[derive(Debug)]`.
+fn synthesize_derive_debug(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(Debug)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut body = String::from("let mut out = JsonOut::new().begin_object()\n");
+    for field in &s.fields {
+        let fname = &field.name;
+        let Some((kind, _ty_name)) = json_field_type_info(&field.ty) else {
+            p.diagnostics.push(
+                Diagnostic::error(
+                    "E0115",
+                    format!("`#[derive(Debug)]` cannot format field `{fname}` of `{}`", s.name),
+                )
+                .at(field.ty.span()),
+            );
+            return None;
+        };
+        match kind {
+            "bytes" => body.push_str(&format!("out = out.key(\"{fname}\").string(self.{fname})\n")),
+            "bool" => body.push_str(&format!("out = out.key(\"{fname}\").boolean(self.{fname})\n")),
+            "i64" => body.push_str(&format!("out = out.key(\"{fname}\").int(self.{fname})\n")),
+            "int_cast" => body.push_str(&format!("out = out.key(\"{fname}\").int(self.{fname} as i64)\n")),
+            "str" => body.push_str(&format!("out = out.key(\"{fname}\").string(Bytes::from_str(self.{fname}))\n")),
+            _ => body.push_str(&format!("out = out.key(\"{fname}\").json(self.{fname}.debug_bytes())\n")),
+        }
+    }
+    body.push_str("out = out.end_object()\nreturn out.bytes()\n");
+    let sname = &s.name;
+    let src = format!("impl {sname} {{\n    pub fn debug_bytes(&self) -> Bytes {{\n{body}    }}\n}}\n");
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Synthesizes `impl Name { pub fn hash_u64(&self) -> u64 { ... } }` for `#[derive(Hash)]`
@@ -1485,7 +1573,7 @@ fn json_field_type_info(ty: &TypeExpr) -> Option<(&'static str, String)> {
                 "Bytes" => Some(("bytes", name.to_string())),
                 "bool" => Some(("bool", name.to_string())),
                 "i64" => Some(("i64", name.to_string())),
-                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "usize" | "isize" => {
+                "i8" | "i16" | "i32" | "u8" | "u16" | "u32" | "u64" | "usize" | "isize" => {
                     Some(("int_cast", name.to_string()))
                 }
                 _ => Some(("struct", name.to_string())),
@@ -1629,6 +1717,9 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             let wants_hash = attrs
                 .iter()
                 .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Hash"));
+            let wants_debug = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Debug"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
             if wants_json {
@@ -1656,6 +1747,11 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
                     p.pending_items.push(impl_item);
                 }
             }
+            if wants_debug {
+                if let Some(impl_item) = synthesize_derive_debug(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
         }
         Item::Enum(e) => {
             e.attrs = attrs;
@@ -1665,6 +1761,244 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             c.attrs = attrs;
             c.is_pub = pub_keyword;
         }
+        _ => {}
+    }
+}
+
+/// Desugars default parameter values and named arguments (`name = expr`) into
+/// normal positional call arguments evaluated at each call site.
+fn desugar_default_and_named_calls(p: &mut Parser, items: &mut [Item]) {
+    let defaults = p.fn_defaults.clone();
+    let mut errors = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                if let Some(body) = &mut f.body {
+                    rewrite_defaults_in_block(body, &defaults, &mut errors);
+                }
+            }
+            Item::Impl(imp) => {
+                for m in &mut imp.methods {
+                    if let Some(body) = &mut m.body {
+                        rewrite_defaults_in_block(body, &defaults, &mut errors);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    p.diagnostics.extend(errors);
+}
+
+fn rewrite_defaults_in_block(
+    block: &mut Block,
+    defaults: &std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let(l) => {
+                if let Some(init) = &mut l.init {
+                    rewrite_defaults_in_expr(init, defaults, errors);
+                }
+            }
+            StmtKind::Expr(e) => rewrite_defaults_in_expr(e, defaults, errors),
+            StmtKind::Item(_) => {}
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        rewrite_defaults_in_expr(tail, defaults, errors);
+    }
+}
+
+fn rewrite_call_args_for_defaults(
+    callee_name: &str,
+    args: &mut Vec<Expr>,
+    call_span: Span,
+    defaults: &std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let Some(sig) = defaults.get(callee_name) else {
+        return;
+    };
+    let has_named = args.iter().any(|a| {
+        matches!(&a.kind, ExprKind::Assign { place, .. } if matches!(&place.kind, ExprKind::Ident(_)))
+    });
+    if !has_named && args.len() >= sig.len() {
+        return;
+    }
+
+    let mut slots: Vec<Option<Expr>> = vec![None; sig.len()];
+    let mut seen_named = false;
+    let mut pos = 0usize;
+    let old_args = std::mem::take(args);
+    for arg in old_args {
+        if let ExprKind::Assign { place, value } = arg.kind {
+            if let ExprKind::Ident(name) = place.kind {
+                seen_named = true;
+                let Some(idx) = sig.iter().position(|(pn, _)| pn == &name) else {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0117",
+                            format!("unknown parameter name `{name}` in call to `{callee_name}`"),
+                        )
+                        .at(place.span),
+                    );
+                    continue;
+                };
+                if slots[idx].is_some() {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0117",
+                            format!("argument for parameter `{name}` specified more than once in call to `{callee_name}`"),
+                        )
+                        .at(place.span),
+                    );
+                    continue;
+                }
+                slots[idx] = Some(*value);
+                continue;
+            }
+            if seen_named {
+                errors.push(
+                    Diagnostic::error(
+                        "E0117",
+                        format!("positional argument cannot follow named argument in call to `{callee_name}`"),
+                    )
+                    .at(arg.span),
+                );
+                continue;
+            }
+            if pos < slots.len() {
+                slots[pos] = Some(Expr {
+                    kind: ExprKind::Assign { place, value },
+                    span: arg.span,
+                });
+                pos += 1;
+            }
+        } else {
+            if seen_named {
+                errors.push(
+                    Diagnostic::error(
+                        "E0117",
+                        format!("positional argument cannot follow named argument in call to `{callee_name}`"),
+                    )
+                    .at(arg.span),
+                );
+                continue;
+            }
+            if pos < slots.len() {
+                slots[pos] = Some(arg);
+                pos += 1;
+            } else {
+                args.push(arg);
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(sig.len());
+    for (idx, (pname, def)) in sig.iter().enumerate() {
+        match slots[idx].take() {
+            Some(expr) => out.push(expr),
+            None => match def {
+                Some(def_expr) => out.push(def_expr.clone()),
+                None => {
+                    errors.push(
+                        Diagnostic::error(
+                            "E0117",
+                            format!("missing required argument `{pname}` in call to `{callee_name}`"),
+                        )
+                        .at(call_span),
+                    );
+                }
+            },
+        }
+    }
+    *args = out;
+}
+
+fn rewrite_defaults_in_expr(
+    expr: &mut Expr,
+    defaults: &std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    match &mut expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            rewrite_defaults_in_expr(callee, defaults, errors);
+            for a in args.iter_mut() {
+                rewrite_defaults_in_expr(a, defaults, errors);
+            }
+            let fname = match &callee.kind {
+                ExprKind::Ident(n) => Some(n.clone()),
+                ExprKind::Path(path) if path.segments.len() == 1 => {
+                    Some(path.segments[0].name.clone())
+                }
+                _ => None,
+            };
+            if let Some(name) = fname {
+                rewrite_call_args_for_defaults(&name, args, expr.span, defaults, errors);
+            }
+        }
+        ExprKind::MethodCall { receiver, method, args, .. } => {
+            rewrite_defaults_in_expr(receiver, defaults, errors);
+            for a in args.iter_mut() {
+                rewrite_defaults_in_expr(a, defaults, errors);
+            }
+            rewrite_call_args_for_defaults(method, args, expr.span, defaults, errors);
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Defer(b) => {
+            rewrite_defaults_in_block(b, defaults, errors);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            rewrite_defaults_in_expr(cond, defaults, errors);
+            rewrite_defaults_in_block(then_block, defaults, errors);
+            if let Some(eb) = else_branch {
+                rewrite_defaults_in_expr(eb, defaults, errors);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_defaults_in_expr(scrutinee, defaults, errors);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    rewrite_defaults_in_expr(g, defaults, errors);
+                }
+                rewrite_defaults_in_expr(&mut arm.body, defaults, errors);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            rewrite_defaults_in_expr(cond, defaults, errors);
+            rewrite_defaults_in_block(body, defaults, errors);
+        }
+        ExprKind::Loop { body } => rewrite_defaults_in_block(body, defaults, errors),
+        ExprKind::For { iter, body, .. } => {
+            rewrite_defaults_in_expr(iter, defaults, errors);
+            rewrite_defaults_in_block(body, defaults, errors);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Assign { place: lhs, value: rhs }
+        | ExprKind::AssignOp { place: lhs, value: rhs, .. }
+        | ExprKind::Index { base: lhs, index: rhs } => {
+            rewrite_defaults_in_expr(lhs, defaults, errors);
+            rewrite_defaults_in_expr(rhs, defaults, errors);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Ref { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::Move(operand)
+        | ExprKind::Await { base: operand, .. }
+        | ExprKind::FieldAccess { base: operand, .. } => {
+            rewrite_defaults_in_expr(operand, defaults, errors);
+        }
+        ExprKind::Return(Some(v)) | ExprKind::Break(Some(v)) => {
+            rewrite_defaults_in_expr(v, defaults, errors);
+        }
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple { elems } => {
+            for e in elems {
+                rewrite_defaults_in_expr(e, defaults, errors);
+            }
+        }
+        ExprKind::Closure { body, .. } => rewrite_defaults_in_expr(body, defaults, errors),
         _ => {}
     }
 }
@@ -1911,7 +2245,33 @@ fn scan_expr_contracts(
         ExprKind::Return(Some(v)) | ExprKind::Break(Some(v)) => {
             scan_expr_contracts(v, contracts, scope, out);
         }
-        ExprKind::MethodCall { receiver, args, .. } => {
+        ExprKind::MethodCall { receiver, method, args, .. } => {
+            if let Some((pnames, reqs)) = contracts.get(method) {
+                let outer_env: std::collections::HashMap<&str, ConstVal> =
+                    scope.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+                let mut env = std::collections::HashMap::new();
+                for (pn, arg) in pnames.iter().zip(args.iter()) {
+                    if let Some(v) = eval_const_val(arg, &outer_env) {
+                        env.insert(pn.as_str(), v);
+                    }
+                }
+                for req in reqs {
+                    if req.stmts.is_empty() {
+                        if let Some(tail) = req.tail.as_deref() {
+                            if matches!(eval_const_val(tail, &env), Some(ConstVal::Bool(false))) {
+                                out.push(
+                                    Diagnostic::warning(
+                                        "W0105",
+                                        format!("call to `{method}` violates its `requires` contract at compile time"),
+                                    )
+                                    .at(expr.span)
+                                    .with_cause("the constant arguments passed here evaluate the precondition to `false`"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             scan_expr_contracts(receiver, contracts, scope, out);
             for a in args {
                 scan_expr_contracts(a, contracts, scope, out);

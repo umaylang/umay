@@ -37,6 +37,7 @@ impl Parser {
                 | TokenKind::AmpAmp
                 | TokenKind::PipePipe
                 | TokenKind::PipeGt
+                | TokenKind::QuestionQuestion
                 | TokenKind::Shl
                 | TokenKind::Shr
                 | TokenKind::Comma
@@ -82,6 +83,7 @@ impl Parser {
                 | TokenKind::AmpAmp
                 | TokenKind::PipePipe
                 | TokenKind::PipeGt
+                | TokenKind::QuestionQuestion
                 | TokenKind::Shl
                 | TokenKind::Shr
                 | TokenKind::Eq

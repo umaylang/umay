@@ -118,8 +118,65 @@ impl Parser {
     /// - `a |> f`       -> `f(a)`
     /// - `a |> f(b, c)` -> `f(a, b, c)`
     /// - `a |> s.m(b)`  -> `s.m(a, b)`
+    ///
+    /// Parses right-associative null-coalescing expressions (`opt ?? fallback`).
+    /// Desugars directly into `match opt { Option::Some(v) => v, Option::None => fallback }`.
+    fn parse_coalesce(&mut self) -> Expr {
+        let lhs = self.parse_binary(0);
+        if !self.at(&TokenKind::QuestionQuestion) {
+            return lhs;
+        }
+        let start = lhs.span;
+        self.advance(); // consume `??`
+        let rhs = self.parse_coalesce();
+        let rhs_span = rhs.span;
+        let span = start.to(rhs_span);
+        let some_path = qualify_builtin_variant("Some", span).unwrap();
+        let none_path = qualify_builtin_variant("None", rhs_span).unwrap();
+        let bind_name = "__umay_coalesce".to_string();
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(lhs),
+                arms: vec![
+                    MatchArm {
+                        pattern: Pattern {
+                            kind: PatternKind::Variant {
+                                path: some_path,
+                                kind: VariantPatternKind::Tuple(vec![Pattern {
+                                    kind: PatternKind::Binding {
+                                        name: bind_name.clone(),
+                                        mutable: false,
+                                        by_ref: None,
+                                    },
+                                    span,
+                                }]),
+                            },
+                            span,
+                        },
+                        guard: None,
+                        body: Expr { kind: ExprKind::Ident(bind_name), span },
+                        span,
+                    },
+                    MatchArm {
+                        pattern: Pattern {
+                            kind: PatternKind::Variant {
+                                path: none_path,
+                                kind: VariantPatternKind::Unit,
+                            },
+                            span: rhs_span,
+                        },
+                        guard: None,
+                        body: rhs,
+                        span: rhs_span,
+                    },
+                ],
+            },
+            span,
+        }
+    }
+
     fn parse_pipe(&mut self) -> Expr {
-        let mut lhs = self.parse_binary(0);
+        let mut lhs = self.parse_coalesce();
         while self.at(&TokenKind::PipeGt) {
             self.advance(); // consume `|>`
             let rhs = self.parse_postfix();
@@ -217,6 +274,83 @@ impl Parser {
                 lhs = Expr { kind: ExprKind::Range { start: Some(Box::new(lhs)), end, inclusive }, span };
                 continue;
             }
+            // Membership check: `x in lo..hi` or `x in lo..=hi`.
+            if min_prec <= 4 && self.at_keyword(Keyword::In) {
+                let start = lhs.span;
+                self.advance(); // consume `in`
+                let range_expr = self.parse_binary(2);
+                let span = start.to(range_expr.span);
+                if let ExprKind::Range { start: r_lo, end: r_hi, inclusive } = range_expr.kind {
+                    let val_name = "__umay_in".to_string();
+                    let val_ident = |sp| Expr { kind: ExprKind::Ident(val_name.clone()), span: sp };
+                    let mut cond: Option<Expr> = None;
+                    if let Some(lo) = r_lo {
+                        let cmp = Expr {
+                            kind: ExprKind::Binary {
+                                op: BinaryOp::Le,
+                                lhs: lo,
+                                rhs: Box::new(val_ident(span)),
+                            },
+                            span,
+                        };
+                        cond = Some(cmp);
+                    }
+                    if let Some(hi) = r_hi {
+                        let hi_op = if inclusive { BinaryOp::Le } else { BinaryOp::Lt };
+                        let cmp = Expr {
+                            kind: ExprKind::Binary {
+                                op: hi_op,
+                                lhs: Box::new(val_ident(span)),
+                                rhs: hi,
+                            },
+                            span,
+                        };
+                        cond = Some(match cond {
+                            Some(prev) => Expr {
+                                kind: ExprKind::Binary {
+                                    op: BinaryOp::And,
+                                    lhs: Box::new(prev),
+                                    rhs: Box::new(cmp),
+                                },
+                                span,
+                            },
+                            None => cmp,
+                        });
+                    }
+                    let tail = cond.unwrap_or(Expr { kind: ExprKind::BoolLit(true), span });
+                    let bind_stmt = Stmt {
+                        kind: StmtKind::Let(LetStmt {
+                            mutable: false,
+                            pattern: Pattern {
+                                kind: PatternKind::Binding {
+                                    name: val_name,
+                                    mutable: false,
+                                    by_ref: None,
+                                },
+                                span: start,
+                            },
+                            ty: None,
+                            init: Some(lhs),
+                            else_block: None,
+                            span: start,
+                        }),
+                        span: start,
+                    };
+                    lhs = Expr {
+                        kind: ExprKind::Block(Block {
+                            stmts: vec![bind_stmt],
+                            tail: Some(Box::new(tail)),
+                            span,
+                        }),
+                        span,
+                    };
+                    continue;
+                }
+                // Fallback if RHS was not a range literal: preserve error cleanly.
+                self.error("E0322", "expected a range (`lo..hi` or `lo..=hi`) after `in`", range_expr.span);
+                lhs = range_expr;
+                continue;
+            }
             let Some((prec, op)) = Self::op_prec(self.kind()) else { break };
             if prec < min_prec || self.deref_starts_line() {
                 break;
@@ -224,6 +358,88 @@ impl Parser {
             let start = lhs.span;
             self.advance();
             let rhs = self.parse_binary(prec + 1);
+            // Chained comparisons: `0 <= i < len` or `lo <= x <= hi`.
+            // Middle expressions are bound to temporaries so side effects run once.
+            if is_comparison_op(op)
+                && matches!(Self::op_prec(self.kind()), Some((_, next_op)) if is_comparison_op(next_op))
+            {
+                let mut ops = vec![op];
+                let mut operands = vec![lhs, rhs];
+                while let Some((nprec, nop)) = Self::op_prec(self.kind()) {
+                    if !is_comparison_op(nop) || self.deref_starts_line() {
+                        break;
+                    }
+                    self.advance();
+                    ops.push(nop);
+                    operands.push(self.parse_binary(nprec + 1));
+                }
+                let span = start.to(operands.last().map(|e| e.span).unwrap_or(start));
+                let mut stmts = Vec::new();
+                let mut bound_refs: Vec<Expr> = Vec::with_capacity(operands.len());
+                let last_idx = operands.len() - 1;
+                for (idx, expr) in operands.into_iter().enumerate() {
+                    if idx > 0 && idx < last_idx {
+                        let tmp = format!("__umay_cmp_{idx}");
+                        let sp = expr.span;
+                        stmts.push(Stmt {
+                            kind: StmtKind::Let(LetStmt {
+                                mutable: false,
+                                pattern: Pattern {
+                                    kind: PatternKind::Binding {
+                                        name: tmp.clone(),
+                                        mutable: false,
+                                        by_ref: None,
+                                    },
+                                    span: sp,
+                                },
+                                ty: None,
+                                init: Some(expr),
+                                else_block: None,
+                                span: sp,
+                            }),
+                            span: sp,
+                        });
+                        bound_refs.push(Expr { kind: ExprKind::Ident(tmp), span: sp });
+                    } else {
+                        bound_refs.push(expr);
+                    }
+                }
+                let mut chain = Expr {
+                    kind: ExprKind::Binary {
+                        op: ops[0],
+                        lhs: Box::new(bound_refs[0].clone()),
+                        rhs: Box::new(bound_refs[1].clone()),
+                    },
+                    span,
+                };
+                for k in 1..ops.len() {
+                    let next_cmp = Expr {
+                        kind: ExprKind::Binary {
+                            op: ops[k],
+                            lhs: Box::new(bound_refs[k].clone()),
+                            rhs: Box::new(bound_refs[k + 1].clone()),
+                        },
+                        span,
+                    };
+                    chain = Expr {
+                        kind: ExprKind::Binary {
+                            op: BinaryOp::And,
+                            lhs: Box::new(chain),
+                            rhs: Box::new(next_cmp),
+                        },
+                        span,
+                    };
+                }
+                lhs = Expr {
+                    kind: ExprKind::Block(Block {
+                        stmts,
+                        tail: Some(Box::new(chain)),
+                        span,
+                    }),
+                    span,
+                };
+                continue;
+            }
             let span = start.to(rhs.span);
             lhs = Expr { kind: ExprKind::Binary { op, lhs: Box::new(lhs), rhs: Box::new(rhs) }, span };
         }
@@ -615,7 +831,11 @@ impl Parser {
         if path.segments.len() == 1 && path.segments[0].args.is_empty() {
             let name = path.segments[0].name.clone();
             let span = path.span;
-            Expr { kind: ExprKind::Ident(name), span }
+            if let Some(qualified) = qualify_builtin_variant(&name, span) {
+                Expr { span, kind: ExprKind::Path(qualified) }
+            } else {
+                Expr { kind: ExprKind::Ident(name), span }
+            }
         } else {
             Expr { span: path.span, kind: ExprKind::Path(path) }
         }
@@ -1128,6 +1348,13 @@ impl Parser {
         // Unit path or binding?
         if path.segments.len() == 1 && path.segments[0].args.is_empty() && !self.at(&TokenKind::LParen) && !self.at(&TokenKind::LBrace) {
             let name = path.segments[0].name.clone();
+            if name == "None" {
+                let q = qualify_builtin_variant("None", path.span).unwrap();
+                return Pattern {
+                    kind: PatternKind::Variant { path: q, kind: VariantPatternKind::Unit },
+                    span: path.span,
+                };
+            }
             return Pattern { kind: PatternKind::Binding { name, mutable: false, by_ref: None }, span: path.span };
         }
         if self.at(&TokenKind::LParen) {
@@ -1140,7 +1367,12 @@ impl Parser {
                 }
             }
             let end = self.expect(TokenKind::RParen, "E0364", "variant pattern").unwrap_or(self.prev_span());
-            return Pattern { kind: PatternKind::Variant { path, kind: VariantPatternKind::Tuple(fields) }, span: start.to(end) };
+            let vpath = if path.segments.len() == 1 && path.segments[0].args.is_empty() {
+                qualify_builtin_variant(&path.segments[0].name, path.span).unwrap_or(path)
+            } else {
+                path
+            };
+            return Pattern { kind: PatternKind::Variant { path: vpath, kind: VariantPatternKind::Tuple(fields) }, span: start.to(end) };
         }
         if self.at(&TokenKind::LBrace) {
             self.advance();
@@ -1168,6 +1400,33 @@ impl Parser {
         }
         Pattern { span: path.span, kind: PatternKind::Variant { path, kind: VariantPatternKind::Unit } }
     }
+}
+
+/// Checks whether `op` participates in Python-style chained comparisons.
+fn is_comparison_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge | BinaryOp::Eq | BinaryOp::Ne
+    )
+}
+
+/// Desugars bare `Some`, `None`, `Ok`, `Err` into `Option::Some`, `Option::None`,
+/// `Result::Ok`, `Result::Err`.
+fn qualify_builtin_variant(name: &str, span: Span) -> Option<Path> {
+    let (owner, variant) = match name {
+        "Some" => ("Option", "Some"),
+        "None" => ("Option", "None"),
+        "Ok" => ("Result", "Ok"),
+        "Err" => ("Result", "Err"),
+        _ => return None,
+    };
+    Some(Path {
+        segments: vec![
+            PathSegment { name: owner.to_string(), span, args: Vec::new(), bindings: Vec::new() },
+            PathSegment { name: variant.to_string(), span, args: Vec::new(), bindings: Vec::new() },
+        ],
+        span,
+    })
 }
 
 /// Prepends Rattle-inspired `invariant { ... }` checks at the start of each loop

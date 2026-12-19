@@ -60,6 +60,9 @@ pub struct Parser {
     /// Collected `requires` contracts for free functions, used to emit `W0105`
     /// when a call site passes constant arguments that violate a precondition.
     fn_contracts: std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
+    /// Collected default parameter definitions for functions/methods, used to
+    /// desugar omitted defaults and named arguments (`name = expr`) at call sites.
+    fn_defaults: std::collections::HashMap<String, Vec<(String, Option<Expr>)>>,
 }
 
 const MAX_DEPTH: usize = 256;
@@ -81,6 +84,7 @@ impl Parser {
             too_deep: false,
             pending_items: Vec::new(),
             fn_contracts: std::collections::HashMap::new(),
+            fn_defaults: std::collections::HashMap::new(),
         }
     }
 

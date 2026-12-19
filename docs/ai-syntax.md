@@ -154,7 +154,25 @@ fn inc(&mut self, delta: i64) -> i64
 
 Built-in prelude assertions: `assert(cond)`, `assert_msg(cond, msg)`, `assert_eq_i64(a, b)`, `assert_eq_bool(a, b)`, `assert_eq_str(a, b)`.
 
-## 10. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
+## 10. Python-Simple Syntax (Waves 20–22)
+
+All desugar in the lexer/parser — zero backend changes, 100% backward compatible.
+
+| Before (verbose) | After (canonical) |
+| :--- | :--- |
+| `Option::Some(x)` / `Option::None` | `Some(x)` / `None` |
+| `Result::Ok(x)` / `Result::Err(e)` | `Ok(x)` / `Err(e)` |
+| `match opt { Option::Some(v) => v, Option::None => 5432 }` | `opt ?? 5432` |
+| `0 <= i && i < len` | `0 <= i < len` (middle evaluated once) |
+| `0 <= x && x <= 9` | `x in 0..=9` (`in lo..hi` or `in lo..=hi`) |
+| `"line1\nline2"` | `"""\nline1\nline2"""` / `r"""..."""` |
+| Separate wrapper fns | `fn connect(host: &str, port: i64 = 5432, tls: bool = true)` + `connect("localhost", tls = false)` |
+
+Default parameter values must be trailing (`E0116`); invalid named/duplicate/missing/positional-after-named call arguments report `E0117`. Defaults are evaluated per call at the call site (zero ABI changes). Scope: single-module declarations.
+
+See [ADR 0024](adr/0024-indentation-syntax.md) for why explicit `{ ... }` blocks remain the single canonical block delimiter instead of lexer-level indentation.
+
+## 11. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 
 - `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.
 - `GinApp::serve_epoll(port, max_conns)` / `serve_epoll_default(port)`: Linux O(1) `epoll` event loop (automatically falls back to `serve_poll` on macOS/Windows).

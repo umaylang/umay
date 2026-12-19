@@ -162,6 +162,17 @@ impl<'a> Lexer<'a> {
             self.error("E0002", "expected `\"` to start raw string literal", start);
             return;
         }
+        let triple = self.peek() == Some('"') && self.peek2() == Some('"');
+        if triple {
+            self.bump();
+            self.bump();
+            if self.peek() == Some('\r') && self.peek2() == Some('\n') {
+                self.bump();
+                self.bump();
+            } else if self.peek() == Some('\n') {
+                self.bump();
+            }
+        }
         let body_start = self.pos;
         loop {
             match self.peek() {
@@ -173,7 +184,18 @@ impl<'a> Lexer<'a> {
                 }
                 Some('"') => {
                     let end = self.pos;
-                    self.bump(); // consume `"`
+                    if triple {
+                        if self.peek2() == Some('"') && self.peek_at(2) == Some('"') {
+                            self.bump();
+                            self.bump();
+                            self.bump();
+                        } else {
+                            self.bump();
+                            continue;
+                        }
+                    } else {
+                        self.bump(); // consume `"`
+                    }
                     let mut matched = 0usize;
                     while matched < hashes && self.peek() == Some('#') {
                         self.bump();
@@ -195,6 +217,17 @@ impl<'a> Lexer<'a> {
     fn string(&mut self, start: usize) {
         // consume the opening quote
         self.bump();
+        let triple = self.peek() == Some('"') && self.peek2() == Some('"');
+        if triple {
+            self.bump();
+            self.bump();
+            if self.peek() == Some('\r') && self.peek2() == Some('\n') {
+                self.bump();
+                self.bump();
+            } else if self.peek() == Some('\n') {
+                self.bump();
+            }
+        }
         let mut interp = false;
         let mut parts: Vec<crate::token::StrPart> = Vec::new();
         // Literal text accumulated since the last interpolation boundary.
@@ -207,8 +240,19 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 Some('"') => {
-                    self.bump();
-                    break;
+                    if triple {
+                        if self.peek2() == Some('"') && self.peek_at(2) == Some('"') {
+                            self.bump();
+                            self.bump();
+                            self.bump();
+                            break;
+                        }
+                        self.bump();
+                        text_buf.push('"');
+                    } else {
+                        self.bump();
+                        break;
+                    }
                 }
                 Some('\\') => match self.escape() {
                     Some(ch) => text_buf.push(ch),
@@ -623,8 +667,8 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        // `..=` must be tested before `..`.
-        if c == '.' && self.at("..=") {
+        // `..=` must be tested before `..`. The first `.` is already in `c`.
+        if c == '.' && self.at(".=") {
             self.bump();
             self.bump();
             self.push(TokenKind::DotDotEq, start);
@@ -658,7 +702,14 @@ impl<'a> Lexer<'a> {
             '&' => TokenKind::Amp,
             '|' => TokenKind::Pipe,
             '^' => TokenKind::Caret,
-            '?' => TokenKind::Question,
+            '?' => {
+                if self.peek() == Some('?') {
+                    self.bump();
+                    TokenKind::QuestionQuestion
+                } else {
+                    TokenKind::Question
+                }
+            }
             '@' => TokenKind::At,
             '#' => TokenKind::Hash,
             '$' => TokenKind::Dollar,
