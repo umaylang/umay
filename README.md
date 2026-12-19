@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png" />
     <source media="(prefers-color-scheme: light)" srcset="assets/logo-light.png" />
-    <img src="assets/logo.png" alt="UMAY logo" width="180" />
+    <img src="assets/logo.png" alt="UMAY logo" width="260" />
   </picture>
   <h1>UMAY</h1>
   <p><strong>A native systems language with Rust-style ownership, direct x86_64 &amp; AArch64 backends, a compiler you can read, and diagnostics built for humans and agents.</strong></p>
