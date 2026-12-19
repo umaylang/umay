@@ -34,9 +34,53 @@ impl GinContext {
 
     fn param(&self, name: &str) -> Bytes = self.req.param(name)
 
+    fn param_i64(&self, name: &str) -> Option<i64> {
+        let raw = self.req.param(name)
+        let n = parse_decimal(raw)
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
     fn query(&self, name: &str) -> Option<Bytes> = self.req.query_param(name)
 
+    fn query_i64(&self, name: &str) -> Option<i64> {
+        let raw = match self.req.query_param(name) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+        let n = parse_decimal(raw)
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
+    fn query_or(&self, name, fallback: &str) -> Bytes =
+        self.req.query_param(name).unwrap_or(Bytes::from_str(fallback))
+
     fn header(&self, name: &str) -> Option<Bytes> = self.req.header(name)
+
+    fn bearer_token(&self) -> Option<Bytes> {
+        let auth = match self.req.header("authorization") {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        }
+        let trimmed = trim(auth)
+        if trimmed.len <= 7usize || !trimmed.starts_with_str("Bearer ") {
+            return Option::None
+        }
+        return Option::Some(trim(trimmed.from(7usize)))
+    }
+
+    fn is_json(&self) -> bool {
+        let ct = match self.req.header("content-type") {
+            Option::Some(v) => v,
+            Option::None => return false,
+        }
+        return ct.find_slice(Bytes::from_str("application/json"), 0usize).is_some()
+    }
 
     fn form(&self, name: &str) -> Option<Bytes> = self.req.form(name)
 
@@ -45,6 +89,30 @@ impl GinContext {
     fn json_field(&self, key: &str) -> Json {
         let b = self.req.body()
         return json_field(&b, key)
+    }
+
+    fn json_str_field(&self, key: &str) -> Option<Bytes> {
+        let v = self.json_field(key)
+        return match v {
+            Json::Text(s) => Option::Some(s),
+            _ => Option::None,
+        }
+    }
+
+    fn json_i64_field(&self, key: &str) -> Option<i64> {
+        let v = self.json_field(key)
+        return match v {
+            Json::Number(n) => Option::Some(json_number_as_i64(n)),
+            _ => Option::None,
+        }
+    }
+
+    fn json_bool_field(&self, key: &str) -> Option<bool> {
+        let v = self.json_field(key)
+        return match v {
+            Json::Bool(b) => Option::Some(b),
+            _ => Option::None,
+        }
     }
 
     fn status(&mut self, code: i32) {
@@ -224,6 +292,10 @@ impl GinApp {
         mw_len: 0usize,
         mw_cap: 0usize,
     }
+
+    fn route_count(&self) -> usize = self.route_len
+
+    fn mw_count(&self) -> usize = self.mw_len
 
     fn release(self) {
         if self.route_cap > 0usize {

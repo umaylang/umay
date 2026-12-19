@@ -118,6 +118,12 @@ impl Bytes {
         return unsafe { same_bytes(self.data as usize, other.data as usize, self.len) }
     }
 
+    // True when the view equals a `&str` literal without needing a temporary binding.
+    fn equals_str(&self, text: &str) -> bool {
+        let other = Bytes::from_str(text)
+        return self.equals(&other)
+    }
+
     // True when the view starts with `prefix`.
     fn starts_with(&self, prefix: Bytes) -> bool {
         if prefix.len > self.len {
@@ -125,6 +131,9 @@ impl Bytes {
         }
         return self.prefix(prefix.len).equals(&prefix)
     }
+
+    // True when the view starts with a `&str` literal.
+    fn starts_with_str(&self, text: &str) -> bool = self.starts_with(Bytes::from_str(text))
 
     // The index of the first `\r\n` at or after `from`.
     fn end_of_line(&self, from: usize) -> Option<usize> {

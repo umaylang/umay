@@ -63,9 +63,8 @@ fn chunked_body_decoder_checks_cleanly() {
 fn main() -> i32 {
     let raw = Bytes::from_str("5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n")
     let decoded = decode_chunked_body(raw)
-    let expected = Bytes::from_str("hello world")
     match decoded {
-        Option::Some(b) => if b.equals(&expected) { 0 } else { 1 },
+        Option::Some(b) => if b.equals_str("hello world") { 0 } else { 1 },
         Option::None => 2,
     }
 }
