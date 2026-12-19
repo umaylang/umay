@@ -16,14 +16,18 @@
 </div>
 
 ```umay
+fn connect(host: &str, port: i64 = 5432, tls: bool = true) -> i64
+    requires { 0 < port < 65536 }
+    = port
+
 fn main() {
-    let name = "Umay"
-    let mut version = 1
+    let port = connect("localhost", tls = false)
+    let maybe_name: Option<&str> = Some("Umay")
+    let name = maybe_name ?? "world"
 
-    print("Hello, {name}")
-
-    version += 1
-    print("Version: {version}")
+    if port in 1..=65535 {
+        print("Hello, {name} on :{port}")
+    }
 }
 ```
 
@@ -65,7 +69,7 @@ fn main() {
 
 UMAY's `-O3` pipeline (MIR simplification, copy propagation, dead-code
 elimination, single-block leaf inlining) and native x86_64 AVX2 runtime power
-[**`umgrep`**](https://github.com/agnogad/umgrep) — a parallel grep tool written
+[**`umgrep`**](https://github.com/umaylang/umgrep) — a parallel grep tool written
 in UMAY that outperforms both `bgrep 0.1.7` and `ripgrep 15.2.0` across all 8
 benchmark workloads on the UMAY repository:
 
@@ -89,7 +93,9 @@ benchmark workloads on the UMAY repository:
 | v1 language and compiler | Stable. Lexer, parser, sema, HIR/MIR, ownership/borrowck, two backends, runtime, build system and LSP. |
 | v2 specification | Separate, frozen-v1-compatible track. Feature-gated additions are opt-in with `#![feature(...)]`; enforcement is enabled with `--features v2-gates`. |
 | v2 first slices | Closures, traits/`dyn Trait` with vtable dispatch, C FFI + `umay bindgen`, `async fn`/`.await`, SDL3 GUI and 2D game, compile-only mobile targets, token macros and `#[derive(Copy)]`. |
-| Verification | `cargo test`: 996 passed, 1 ignored. `cargo clippy --all-targets -- -D warnings`: clean. UI snapshots and gated tests run in CI. |
+| AI-native syntax & contracts (Waves 1–23) | Bare `Some`/`None`/`Ok`/`Err`, suffix-free literals in hinted returns, `??`, chained comparisons (`0 <= i < len`), `x in 0..=9`, `"""..."""` / `r"""..."""`, default params & named args (`E0116`/`E0117`), `let (a, b)`, `fn =`, `a, b: T`, `|>`, `let..else`, `if let`, `while let`, explicit `{}` rationale ([ADR 0024](docs/adr/0024-indentation-syntax.md)). |
+| Verification, runtime & derives | `requires` / `ensures` / `old()` / `invariant`, `umay check --verify-contracts` bounded interval verifier (`W0104`–`W0107`), `impl` method `W0105`, user-defined `Drop`, Linux `epoll` async `Reactor` & `CancelToken`, `#[derive(Copy, Json, Default, PartialEq, Clone, Hash, Debug)]`, LSP contract hover, macro span remapping, `umay test`. |
+| Verification | `cargo test --workspace --no-fail-fast -- --skip backend_differential_ci`: **1,097 passed, 0 failed, 1 ignored**. `cargo clippy --all-targets -- -D warnings`: clean (0 errors, 0 warnings). UI snapshots (7 fixtures) and `v2-gates` (12 tests) pass. Zero crate deps & `#![deny(unsafe_code)]`. |
 | Active caveats | v2 additions are deliberately narrow; see [Not yet](#not-yet) and [ROADMAP.md](ROADMAP.md). |
 
 v1 programs compile unchanged. Nothing in v2 changes an existing program's
@@ -236,10 +242,12 @@ SDL_VIDEODRIVER=dummy ./dist/main
 | [docs/compiler-architecture.md](docs/compiler-architecture.md) | Pipeline, modules, interfaces |
 | [docs/diagnostics.md](docs/diagnostics.md) | Codes, schema, JSON contract |
 | [docs/build-system.md](docs/build-system.md) | Manifest, caching, native dependencies |
+| [docs/ai-syntax.md](docs/ai-syntax.md) | Python-simple, AI-native syntax (Waves 1–23) |
+| [AGENTS.md](AGENTS.md) | Concise guide for AI coding agents writing UMAY |
 | [docs/measurements.md](docs/measurements.md) | Recorded timings, sizes and baselines |
 | [ROADMAP.md](ROADMAP.md) | Milestones and explicit exit criteria |
 | [CHANGELOG.md](CHANGELOG.md) | Release history |
-| [docs/adr/](docs/adr/) | Architecture Decision Records (0001–0022) |
+| [docs/adr/](docs/adr/) | Architecture Decision Records (0001–0024) |
 
 Repository overview:
 
@@ -274,9 +282,10 @@ truncated or mutated input, and generated archives are byte-reproducible.
 
 These are real limits, not hidden bugs. Each is tracked in `ROADMAP.md`.
 
-- **Async:** no reactor or waker wake; `Pending` is handled by a bounded
-  busy-poll loop for concrete futures. No `Pin`, `spawn`, `select`, `timeout`,
-  cancellation, `Send` bounds or async I/O wrappers.
+- **Async:** Linux `epoll` `Reactor`, `CancelToken`, `reactor_sleep_ms`, and
+  `reactor_wait_readable` are available in `stdlib/async_rt.um`, but `async fn`
+  `block_on` still uses a bounded busy-poll loop; no `Pin`, `spawn`, `select`,
+  or static `Send`/`Sync` enforcement (`E0212`–`E0213`).
 - **GUI:** no `umay-gui` `dyn Backend` facade, fonts, menus, dialogs, asset
   packaging, accessibility or webview JS↔UMAY callbacks.
 - **Mobile:** compile-only objects; no iOS codesign/SPM/WKWebView shell, no
