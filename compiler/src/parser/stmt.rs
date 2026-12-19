@@ -271,11 +271,12 @@ impl Parser {
     }
 }
 
-/// Collects every identifier bound by `pattern` in left-to-right order.
-fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<(String, crate::source::Span)>) {
+/// Collects every identifier bound by `pattern` in left-to-right order,
+/// preserving per-binding `mut` modifiers.
+fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<(String, bool, crate::source::Span)>) {
     match &pattern.kind {
-        PatternKind::Binding { name, .. } if name != "_" => {
-            out.push((name.clone(), pattern.span));
+        PatternKind::Binding { name, mutable, .. } if name != "_" => {
+            out.push((name.clone(), *mutable, pattern.span));
         }
         PatternKind::Tuple(items) => {
             for item in items {
@@ -286,7 +287,7 @@ fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<(String, crate::sou
             for field in fields {
                 match &field.pattern {
                     Some(p) => collect_pattern_bindings(p, out),
-                    None => out.push((field.name.clone(), field.span)),
+                    None => out.push((field.name.clone(), false, field.span)),
                 }
             }
         }
@@ -301,7 +302,7 @@ fn collect_pattern_bindings(pattern: &Pattern, out: &mut Vec<(String, crate::sou
                 for field in fields {
                     match &field.pattern {
                         Some(p) => collect_pattern_bindings(p, out),
-                        None => out.push((field.name.clone(), field.span)),
+                        None => out.push((field.name.clone(), false, field.span)),
                     }
                 }
             }
@@ -337,10 +338,14 @@ fn desugar_let_else(mut let_stmt: LetStmt, init: Box<Expr>, else_block: Block) -
             Expr { kind: ExprKind::Tuple { elems: Vec::new() }, span },
         ),
         1 => {
-            let (name, bspan) = bindings[0].clone();
+            let (name, pat_mut, bspan) = bindings[0].clone();
             (
                 Pattern {
-                    kind: PatternKind::Binding { name: name.clone(), mutable: let_stmt.mutable, by_ref: None },
+                    kind: PatternKind::Binding {
+                        name: name.clone(),
+                        mutable: let_stmt.mutable || pat_mut,
+                        by_ref: None,
+                    },
                     span: bspan,
                 },
                 Expr { kind: ExprKind::Ident(name), span: bspan },
@@ -349,14 +354,18 @@ fn desugar_let_else(mut let_stmt: LetStmt, init: Box<Expr>, else_block: Block) -
         _ => {
             let pat_items = bindings
                 .iter()
-                .map(|(n, sp)| Pattern {
-                    kind: PatternKind::Binding { name: n.clone(), mutable: let_stmt.mutable, by_ref: None },
+                .map(|(n, pat_mut, sp)| Pattern {
+                    kind: PatternKind::Binding {
+                        name: n.clone(),
+                        mutable: let_stmt.mutable || *pat_mut,
+                        by_ref: None,
+                    },
                     span: *sp,
                 })
                 .collect();
             let expr_items = bindings
                 .iter()
-                .map(|(n, sp)| Expr { kind: ExprKind::Ident(n.clone()), span: *sp })
+                .map(|(n, _, sp)| Expr { kind: ExprKind::Ident(n.clone()), span: *sp })
                 .collect();
             (
                 Pattern { kind: PatternKind::Tuple(pat_items), span },

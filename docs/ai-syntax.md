@@ -90,7 +90,27 @@ struct Item {
 }
 ```
 
-## 8. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
+## 8. `if let` and `while let`
+
+Desugar directly into `match` and `loop { match ... }` with zero backend changes. Works both as statements and value-returning expressions, and chains with `else if let`:
+
+```umay
+let label = if let Option::Some(x) = opt {
+    x * 2
+} else if let Option::Some(y) = fallback {
+    y
+} else {
+    0
+}
+
+while let Option::Some(item) = next_item(&mut cursor) {
+    process(item)
+}
+```
+
+`let ... else` also preserves per-binding `mut` flags, so both `let Option::Some(mut x) = v else { ... }` and `let mut Option::Some(x) = v else { ... }` allow mutating `x`.
+
+## 9. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 
 - `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.
 - `GinApp::serve_epoll(port, max_conns)` / `serve_epoll_default(port)`: Linux O(1) `epoll` event loop (automatically falls back to `serve_poll` on macOS/Windows).

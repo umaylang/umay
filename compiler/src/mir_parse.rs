@@ -524,9 +524,22 @@ fn parse_operand_list(s: &str, strings: &mut Vec<String>, n: usize) -> Result<Ve
     // contain commas at depth 0 except as separators.
     let mut out = Vec::new();
     let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escaped = false;
     let mut start = 0usize;
     for (i, c) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            continue;
+        }
         match c {
+            '"' => in_str = true,
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
             ',' if depth == 0 => {
@@ -600,8 +613,9 @@ fn parse_constant(s: &str, strings: &mut Vec<String>, n: usize) -> Result<Consta
     }
     if s.starts_with('"') {
         // `"text"#3`
-        let end = s
+        let end = s[1..]
             .rfind('"')
+            .map(|i| i + 1)
             .ok_or_else(|| ParseError { line: n, message: "unterminated string".into() })?;
         let text: String = unescape(&s[1..end]);
         strings.push(text);

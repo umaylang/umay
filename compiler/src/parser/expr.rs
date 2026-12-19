@@ -478,13 +478,7 @@ impl Parser {
             }
             TokenKind::Keyword(Keyword::If) => self.parse_if(),
             TokenKind::Keyword(Keyword::Match) => self.parse_match(),
-            TokenKind::Keyword(Keyword::While) => {
-                self.advance();
-                let cond = self.parse_condition();
-                let body = self.parse_block();
-                let span = start.to(body.span);
-                Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span }
-            }
+            TokenKind::Keyword(Keyword::While) => self.parse_while(),
             TokenKind::Keyword(Keyword::Loop) => {
                 self.advance();
                 let body = self.parse_block();
@@ -805,9 +799,107 @@ impl Parser {
         expr
     }
 
+    fn parse_while(&mut self) -> Expr {
+        let start = self.span();
+        self.advance(); // while
+        if self.eat_keyword(Keyword::Let) {
+            let pat = self.parse_pattern();
+            self.expect(TokenKind::Eq, "E0320", "`while let`");
+            let scrutinee = self.parse_condition();
+            let body = self.parse_block();
+            let end = body.span;
+            let span = start.to(end);
+            let match_expr = Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms: vec![
+                        MatchArm {
+                            pattern: pat,
+                            guard: None,
+                            body: Expr { kind: ExprKind::Block(body), span: end },
+                            span,
+                        },
+                        MatchArm {
+                            pattern: Pattern {
+                                kind: PatternKind::Binding {
+                                    name: "_".into(),
+                                    mutable: false,
+                                    by_ref: None,
+                                },
+                                span: end,
+                            },
+                            guard: None,
+                            body: Expr { kind: ExprKind::Break(None), span: end },
+                            span: end,
+                        },
+                    ],
+                },
+                span,
+            };
+            let loop_body = Block {
+                stmts: Vec::new(),
+                tail: Some(Box::new(match_expr)),
+                span,
+            };
+            return Expr { kind: ExprKind::Loop { body: loop_body }, span };
+        }
+        let cond = self.parse_condition();
+        let body = self.parse_block();
+        let span = start.to(body.span);
+        Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span }
+    }
+
     fn parse_if(&mut self) -> Expr {
         let start = self.span();
         self.advance(); // if
+        if self.eat_keyword(Keyword::Let) {
+            let pat = self.parse_pattern();
+            self.expect(TokenKind::Eq, "E0320", "`if let`");
+            let scrutinee = self.parse_condition();
+            let then_block = self.parse_block();
+            let then_span = then_block.span;
+            let else_expr = if self.at_keyword(Keyword::Else) {
+                self.advance();
+                if self.at_keyword(Keyword::If) {
+                    self.parse_if()
+                } else {
+                    let b = self.parse_block();
+                    let sp = b.span;
+                    Expr { kind: ExprKind::Block(b), span: sp }
+                }
+            } else {
+                Expr { kind: ExprKind::Tuple { elems: Vec::new() }, span: then_span }
+            };
+            let else_span = else_expr.span;
+            let span = start.to(else_span);
+            return Expr {
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms: vec![
+                        MatchArm {
+                            pattern: pat,
+                            guard: None,
+                            body: Expr { kind: ExprKind::Block(then_block), span: then_span },
+                            span: then_span,
+                        },
+                        MatchArm {
+                            pattern: Pattern {
+                                kind: PatternKind::Binding {
+                                    name: "_".into(),
+                                    mutable: false,
+                                    by_ref: None,
+                                },
+                                span: else_span,
+                            },
+                            guard: None,
+                            body: else_expr,
+                            span: else_span,
+                        },
+                    ],
+                },
+                span,
+            };
+        }
         let cond = self.parse_condition();
         let then_block = self.parse_block();
         let mut else_branch = None;

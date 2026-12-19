@@ -46,7 +46,42 @@ impl FnChecker<'_, '_> {
         }
 
         let mut callee_hir = self.check_expr(callee);
-        let mut arg_hirs: Vec<HirExpr> = args.iter().map(|a| self.check_expr(a)).collect();
+        let hint_params: Vec<TyId> = match self.cx.cx.kind(callee_hir.ty).clone() {
+            TyKind::FnPtr { params, .. } => params,
+            TyKind::Adt { def, .. } => {
+                if let Some(trampoline) = self.cx.closure_fn_by_def.get(&def).copied() {
+                    let env_len = self
+                        .cx
+                        .hir
+                        .structs
+                        .iter()
+                        .find(|s| s.def_id == def)
+                        .map(|s| s.fields.len())
+                        .unwrap_or(0);
+                    self.cx
+                        .hir
+                        .fns
+                        .iter()
+                        .find(|f| f.id == trampoline)
+                        .map(|f| f.params.iter().skip(env_len).copied().collect())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        let mut arg_hirs: Vec<HirExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let h = hint_params
+                    .get(i)
+                    .copied()
+                    .filter(|t| !self.cx.cx.is_error(*t));
+                self.check_expr_hinted(a, h)
+            })
+            .collect();
 
         // A closure value is an environment struct. Calling it means calling
         // the generated trampoline with the environment as its first argument.
