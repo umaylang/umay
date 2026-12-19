@@ -37,6 +37,9 @@ impl Parser {
                 }
             }
         }
+        if !self.fn_contracts.is_empty() {
+            check_static_contract_calls(self, &items);
+        }
         let end = self.prev_span();
         Program { items, features, span: start.to(end) }
     }
@@ -557,6 +560,10 @@ impl Parser {
         } else {
             None
         };
+        if !method && !requires.is_empty() {
+            let pnames: Vec<String> = params.iter().map(|p| p.name.clone().unwrap_or_default()).collect();
+            self.fn_contracts.insert(name.clone(), (pnames, requires.clone()));
+        }
         if let Some(b) = body.take() {
             if !requires.is_empty() || !ensures.is_empty() {
                 for r in &requires {
@@ -1622,6 +1629,203 @@ pub(super) fn warn_if_const_false_contract(p: &mut Parser, block: &Block, kind: 
                 .at(block.span)
                 .with_cause("this contract will always panic when reached at runtime"),
         );
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ConstVal {
+    Int(i128),
+    Bool(bool),
+}
+
+fn eval_const_val(expr: &Expr, env: &std::collections::HashMap<&str, ConstVal>) -> Option<ConstVal> {
+    match &expr.kind {
+        ExprKind::IntLit { value, .. } => Some(ConstVal::Int(*value as i128)),
+        ExprKind::BoolLit(b) => Some(ConstVal::Bool(*b)),
+        ExprKind::Ident(name) => env.get(name.as_str()).copied(),
+        ExprKind::Unary { op: UnaryOp::Neg, operand } => match eval_const_val(operand, env)? {
+            ConstVal::Int(n) => Some(ConstVal::Int(-n)),
+            _ => None,
+        },
+        ExprKind::Unary { op: UnaryOp::Not, operand } => match eval_const_val(operand, env)? {
+            ConstVal::Bool(b) => Some(ConstVal::Bool(!b)),
+            _ => None,
+        },
+        ExprKind::Block(b) if b.stmts.is_empty() => eval_const_val(b.tail.as_deref()?, env),
+        ExprKind::Binary { op, lhs, rhs } => {
+            let l = eval_const_val(lhs, env)?;
+            let r = eval_const_val(rhs, env)?;
+            match (op, l, r) {
+                (BinaryOp::Eq, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a == b)),
+                (BinaryOp::Ne, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a != b)),
+                (BinaryOp::Lt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a < b)),
+                (BinaryOp::Le, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a <= b)),
+                (BinaryOp::Gt, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a > b)),
+                (BinaryOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Bool(a >= b)),
+                (BinaryOp::Eq, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a == b)),
+                (BinaryOp::Ne, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a != b)),
+                (BinaryOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a && b)),
+                (BinaryOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Some(ConstVal::Bool(a || b)),
+                (BinaryOp::Add, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_add(b)?)),
+                (BinaryOp::Sub, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_sub(b)?)),
+                (BinaryOp::Mul, ConstVal::Int(a), ConstVal::Int(b)) => Some(ConstVal::Int(a.checked_mul(b)?)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn check_static_contract_calls(p: &mut Parser, items: &[Item]) {
+    let contracts = p.fn_contracts.clone();
+    let mut warnings = Vec::new();
+    for item in items {
+        match item {
+            Item::Fn(f) => {
+                if let Some(body) = &f.body {
+                    scan_block_contracts(body, &contracts, &mut warnings);
+                }
+            }
+            Item::Impl(imp) => {
+                for m in &imp.methods {
+                    if let Some(body) = &m.body {
+                        scan_block_contracts(body, &contracts, &mut warnings);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    p.diagnostics.extend(warnings);
+}
+
+fn scan_block_contracts(
+    block: &Block,
+    contracts: &std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
+    out: &mut Vec<Diagnostic>,
+) {
+    for stmt in &block.stmts {
+        match &stmt.kind {
+            StmtKind::Let(l) => {
+                if let Some(init) = &l.init {
+                    scan_expr_contracts(init, contracts, out);
+                }
+            }
+            StmtKind::Expr(e) => scan_expr_contracts(e, contracts, out),
+            StmtKind::Item(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail {
+        scan_expr_contracts(tail, contracts, out);
+    }
+}
+
+fn scan_expr_contracts(
+    expr: &Expr,
+    contracts: &std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
+    out: &mut Vec<Diagnostic>,
+) {
+    match &expr.kind {
+        ExprKind::Call { callee, args, .. } => {
+            let fname = match &callee.kind {
+                ExprKind::Ident(n) => Some(n.as_str()),
+                ExprKind::Path(path) if path.segments.len() == 1 => {
+                    Some(path.segments[0].name.as_str())
+                }
+                _ => None,
+            };
+            if let Some(name) = fname {
+                if let Some((pnames, reqs)) = contracts.get(name) {
+                    let empty = std::collections::HashMap::new();
+                    let mut env = std::collections::HashMap::new();
+                    for (pn, arg) in pnames.iter().zip(args.iter()) {
+                        if let Some(v) = eval_const_val(arg, &empty) {
+                            env.insert(pn.as_str(), v);
+                        }
+                    }
+                    for req in reqs {
+                        if req.stmts.is_empty() {
+                            if let Some(tail) = req.tail.as_deref() {
+                                if matches!(eval_const_val(tail, &env), Some(ConstVal::Bool(false))) {
+                                    out.push(
+                                        Diagnostic::warning(
+                                            "W0105",
+                                            format!("call to `{name}` violates its `requires` contract at compile time"),
+                                        )
+                                        .at(expr.span)
+                                        .with_cause("the constant arguments passed here evaluate the precondition to `false`"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            scan_expr_contracts(callee, contracts, out);
+            for a in args {
+                scan_expr_contracts(a, contracts, out);
+            }
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Defer(b) => {
+            scan_block_contracts(b, contracts, out);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            scan_expr_contracts(cond, contracts, out);
+            scan_block_contracts(then_block, contracts, out);
+            if let Some(eb) = else_branch {
+                scan_expr_contracts(eb, contracts, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            scan_expr_contracts(scrutinee, contracts, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    scan_expr_contracts(g, contracts, out);
+                }
+                scan_expr_contracts(&arm.body, contracts, out);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            scan_expr_contracts(cond, contracts, out);
+            scan_block_contracts(body, contracts, out);
+        }
+        ExprKind::Loop { body } => scan_block_contracts(body, contracts, out),
+        ExprKind::For { iter, body, .. } => {
+            scan_expr_contracts(iter, contracts, out);
+            scan_block_contracts(body, contracts, out);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Assign { place: lhs, value: rhs }
+        | ExprKind::AssignOp { place: lhs, value: rhs, .. }
+        | ExprKind::Index { base: lhs, index: rhs } => {
+            scan_expr_contracts(lhs, contracts, out);
+            scan_expr_contracts(rhs, contracts, out);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Ref { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::Move(operand)
+        | ExprKind::Await { base: operand, .. }
+        | ExprKind::FieldAccess { base: operand, .. } => {
+            scan_expr_contracts(operand, contracts, out);
+        }
+        ExprKind::Return(Some(v)) | ExprKind::Break(Some(v)) => {
+            scan_expr_contracts(v, contracts, out);
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            scan_expr_contracts(receiver, contracts, out);
+            for a in args {
+                scan_expr_contracts(a, contracts, out);
+            }
+        }
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple { elems } => {
+            for e in elems {
+                scan_expr_contracts(e, contracts, out);
+            }
+        }
+        ExprKind::Closure { body, .. } => scan_expr_contracts(body, contracts, out),
+        _ => {}
     }
 }
 

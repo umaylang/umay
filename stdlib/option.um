@@ -41,6 +41,17 @@ impl<T> Option<T> {
         }
     }
 
+    // The value, or panics with `msg` when there is none.
+    fn expect(self, msg: *const u8) -> T {
+        return match self {
+            Option::Some(value) => value,
+            Option::None => {
+                panic(msg)
+                loop {}
+            }
+        }
+    }
+
     // The value, or panics when there is none.
     fn unwrap(self) -> T {
         return match self {
@@ -78,6 +89,17 @@ impl<T, E> Result<T, E> {
         return match self {
             Result::Ok(value) => value,
             Result::Err(_) => fallback,
+        }
+    }
+
+    // The success value, or panics with `msg` when the computation failed.
+    fn expect(self, msg: *const u8) -> T {
+        return match self {
+            Result::Ok(value) => value,
+            Result::Err(_) => {
+                panic(msg)
+                loop {}
+            }
         }
     }
 

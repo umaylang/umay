@@ -706,6 +706,13 @@ pub static EXPLAIN: &[ExplainEntry] = &[
          reaching it will always panic at runtime with a contract violation.",
         Some("fn bad(x: i64) -> i64 requires { false } { x }   // always fails"),
     ),
+    e(
+        "W0105",
+        "call violates callee `requires` contract at compile time",
+        "The constant arguments passed to this call statically violate one of the callee's \
+         `requires { ... }` preconditions, so the call will always panic at runtime.",
+        Some("fn divide(a, b: i64) -> i64 requires { b != 0i64 } = a / b\nlet _ = divide(10i64, 0i64)"),
+    ),
     // ---- lint -------------------------------------------------------------
     e(
         "L0101",

@@ -57,6 +57,9 @@ pub struct Parser {
     /// `parse_item` returns one. The remainder waits here for the enclosing
     /// item loop to collect it.
     pending_items: Vec<Item>,
+    /// Collected `requires` contracts for free functions, used to emit `W0105`
+    /// when a call site passes constant arguments that violate a precondition.
+    fn_contracts: std::collections::HashMap<String, (Vec<String>, Vec<Block>)>,
 }
 
 const MAX_DEPTH: usize = 256;
@@ -77,6 +80,7 @@ impl Parser {
             no_struct_literal: false,
             too_deep: false,
             pending_items: Vec::new(),
+            fn_contracts: std::collections::HashMap::new(),
         }
     }
 

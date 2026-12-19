@@ -88,7 +88,7 @@ COMMANDS:
                        (--emit-stdout writes the module to stdout instead)
     build <file>       Compile to an executable in dist/
     run <file>         Compile and run it, reporting its exit status
-    test <file>        Discover and run `#[test]` functions in a file
+    test <files...>    Discover and run `#[test]` functions (isolated per test)
     asm <file>         Print the generated assembly
     ast <file>         Print the parsed syntax tree
     expand <file>      Print macro-expanded source (--format json for spans)
@@ -1072,10 +1072,21 @@ fn entry_from_manifest() -> Result<String, u8> {
 }
 
 fn cmd_test(args: &[String]) -> u8 {
-    let Some(file) = args.first() else {
-        eprintln!("umay: `test` takes a source file path");
+    if args.is_empty() {
+        eprintln!("umay: `test` takes one or more source file paths");
         return exit::USAGE;
-    };
+    }
+    let mut overall = exit::OK;
+    for file in args {
+        let code = run_test_file(file);
+        if code != exit::OK {
+            overall = code;
+        }
+    }
+    overall
+}
+
+fn run_test_file(file: &str) -> u8 {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) => {
@@ -1109,19 +1120,45 @@ fn cmd_test(args: &[String]) -> u8 {
         eprintln!("umay: `umay test` file `{file}` must not also define `fn main()`");
         return exit::USAGE;
     }
-    let mut harness = String::with_capacity(text.len() + tests.len() * 64 + 128);
+    let stem = format!("umay_test_harness_{}", std::process::id());
+    let mut harness = String::with_capacity(text.len() + tests.len() * 256 + 256);
     harness.push_str(&text);
     harness.push_str("\nfn main() -> i32 {\n");
+    harness.push_str("    let mut __passed = 0i64\n");
+    harness.push_str("    let mut __failed = 0i64\n");
     harness.push_str(&format!("    println(\"running {} tests\")\n", tests.len()));
     for name in &tests {
-        harness.push_str(&format!("    {name}()\n"));
-        harness.push_str(&format!("    println(\"test {name} ... ok\")\n"));
+        harness.push_str(&format!(
+            "    {{\n\
+             \x20       let __env = alloc(512usize)\n\
+             \x20       umay_ops_panic_arm(__env)\n\
+             \x20       if umay_ops_setjmp(__env) != 0 {{\n\
+             \x20           umay_ops_panic_disarm()\n\
+             \x20           dealloc(__env)\n\
+             \x20           println(\"test {name} ... FAILED\")\n\
+             \x20           __failed = __failed + 1i64\n\
+             \x20       }} else {{\n\
+             \x20           {name}()\n\
+             \x20           umay_ops_panic_disarm()\n\
+             \x20           dealloc(__env)\n\
+             \x20           println(\"test {name} ... ok\")\n\
+             \x20           __passed = __passed + 1i64\n\
+             \x20       }}\n\
+             \x20   }}\n"
+        ));
     }
-    harness.push_str(&format!(
-        "    println(\"test result: ok. {} passed; 0 failed\")\n    return 0\n}}\n",
-        tests.len()
-    ));
-    let harness_path = std::env::temp_dir().join(format!("umay_test_harness_{}.um", std::process::id()));
+    harness.push_str(
+        "    if __failed == 0i64 {\n\
+         \x20       print(\"test result: ok. \")\n\
+         \x20       println_i64(__passed)\n\
+         \x20       return 0\n\
+         \x20   }\n\
+         \x20   print(\"test result: FAILED. failed=\")\n\
+         \x20   println_i64(__failed)\n\
+         \x20   return 1\n\
+         }\n",
+    );
+    let harness_path = std::env::temp_dir().join(format!("{stem}.um"));
     if let Err(e) = std::fs::write(&harness_path, harness) {
         eprintln!("umay: cannot write test harness: {e}");
         return exit::IO_ERROR;
@@ -1129,6 +1166,10 @@ fn cmd_test(args: &[String]) -> u8 {
     let harness_str = harness_path.to_string_lossy().into_owned();
     let code = cmd_build(&[harness_str], true);
     let _ = std::fs::remove_file(&harness_path);
+    let _ = std::fs::remove_file(Path::new("dist").join(&stem));
+    let _ = std::fs::remove_file(Path::new("dist").join(format!("{stem}.exe")));
+    let _ = std::fs::remove_file(Path::new("dist").join(format!("{stem}.o")));
+    let _ = std::fs::remove_file(Path::new("dist").join(format!("{stem}.s")));
     code
 }
 

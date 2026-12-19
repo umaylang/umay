@@ -158,3 +158,10 @@ fn same_bytes(a: usize, b: usize, count: usize) -> bool {
     }
     return true
 }
+
+// Panics if two `Bytes` views do not contain identical bytes.
+pub fn assert_eq_bytes(actual: &Bytes, expected: &Bytes) {
+    if !actual.equals(expected) {
+        panic("assert_eq_bytes failed")
+    }
+}

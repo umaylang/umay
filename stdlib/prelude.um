@@ -189,6 +189,12 @@ pub fn assert_eq_i64(actual: i64, expected: i64) {
     }
 }
 
+pub fn assert_ne_i64(actual: i64, expected: i64) {
+    if actual == expected {
+        umay_fail("assert_ne_i64 failed")
+    }
+}
+
 pub fn assert_eq_bool(actual: bool, expected: bool) {
     if actual != expected {
         umay_fail("assert_eq_bool failed")
