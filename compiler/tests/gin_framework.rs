@@ -243,6 +243,42 @@ fn main() -> i32 {
 }
 
 #[test]
+fn h2_hpack_s3_kafka_otel_clients_check_cleanly() {
+    let src = r##"
+fn ok(c: &mut GinContext) = c.json_ok(r#"{"ok":true}"#)
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.get("/health", ok)
+    let sock = closed_socket()
+    let _ = h2_serve_connection(&sock, &app)
+    let _ = h2_encode_response_headers(1u32, 200, Bytes::from_str("application/json"), 11usize, false)
+    let _ = hpack_decode_headers(Bytes::from_str(""))
+    app.release()
+
+    let s3 = S3Client::new("127.0.0.1", 9000u16, "AKIA", "SECRET", "us-east-1", "b")
+    let _ = s3.put_object("a", Bytes::from_str("x"), "text/plain", "20261219T000000Z", "20261219")
+    let _ = s3.delete_object("a", "20261219T000000Z", "20261219")
+
+    let Option::Some(k0) = KafkaClient::connect("127.0.0.1", 9092u16) else {
+        return 0
+    }
+    let mut k = k0
+    let _ = k.api_versions("umay")
+    let _ = k.produce("umay", "t", 0u32, Bytes::from_str("m"))
+    k.close()
+
+    let mut ot = OtelExporter::new("127.0.0.1", 4318u16)
+    ot.record_span(Bytes::from_str("op"), Bytes::from_str("0123456789abcdef0123456789abcdef"), Bytes::from_str("0123456789abcdef"), 200i64, 1i64)
+    let _ = ot.flush_http()
+    ot.close()
+    return 0
+}
+"##;
+    check_clean("h2_s3_kafka_otel.um", src);
+}
+
+#[test]
 fn redis_and_postgres_clients_check_cleanly() {
     let src = r#"
 fn main() -> i32 {

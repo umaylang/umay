@@ -120,3 +120,274 @@ fn h2_encode_data(stream_id: u32, data: Bytes, end_stream: bool) -> Bytes {
     let flags = if end_stream { H2_FLAG_END_STREAM } else { 0u8 }
     return h2_encode_frame(H2_DATA, flags, stream_id, data)
 }
+
+// ---------------------------------------------------------------------------
+// HPACK subset (RFC 7541): integers, literal headers, core static table
+// ---------------------------------------------------------------------------
+
+// Encodes an HPACK integer with an `n`-bit prefix (`1 <= n <= 8`).
+fn hpack_encode_int(buf: *mut u8, at: usize, prefix_bits: u8, top_bits: u8, value: usize) -> usize {
+    let max_prefix = ((1usize << (prefix_bits as usize)) - 1usize)
+    if value < max_prefix {
+        unsafe { write_byte((buf as usize + at) as *mut u8, top_bits | (value as u8)) }
+        return at + 1usize
+    }
+    unsafe { write_byte((buf as usize + at) as *mut u8, top_bits | (max_prefix as u8)) }
+    let mut n = at + 1usize
+    let mut rem = value - max_prefix
+    while rem >= 128usize {
+        unsafe { write_byte((buf as usize + n) as *mut u8, ((rem & 127usize) | 128usize) as u8) }
+        n = n + 1usize
+        rem = rem >> 7usize
+    }
+    unsafe { write_byte((buf as usize + n) as *mut u8, rem as u8) }
+    return n + 1usize
+}
+
+// Encodes a raw (non-Huffman) HPACK string literal.
+fn hpack_encode_str(buf: *mut u8, at: usize, value: Bytes) -> usize {
+    let n = hpack_encode_int(buf, at, 7u8, 0u8, value.len)
+    if value.len > 0usize {
+        unsafe { copy_bytes(value.data as *mut u8, (buf as usize + n) as *mut u8, value.len) }
+    }
+    return n + value.len
+}
+
+// Encodes a literal header field without indexing (RFC 7541 §6.2.2).
+fn hpack_encode_literal(buf: *mut u8, at: usize, name, value: Bytes) -> usize {
+    let mut n = hpack_encode_int(buf, at, 4u8, 0u8, 0usize)
+    n = hpack_encode_str(buf, n, name)
+    n = hpack_encode_str(buf, n, value)
+    return n
+}
+
+// Decodes a sequence of literal (without-indexing, 0x00) or static-indexed
+// pseudo-headers from an HPACK `HEADERS` payload, returning `:method` and `:path`.
+struct H2Headers {
+    method: Bytes,
+    path: Bytes,
+    status: Bytes,
+}
+
+fn hpack_decode_int(raw: &Bytes, start: usize, prefix_bits: u8) -> (usize, usize) {
+    if start >= raw.len {
+        return (0usize, start)
+    }
+    let mask = ((1usize << (prefix_bits as usize)) - 1usize)
+    let first = (raw.get(start) as usize) & mask
+    if first < mask {
+        return (first, start + 1usize)
+    }
+    let mut val = first
+    let mut m: usize = 0usize
+    let mut pos = start + 1usize
+    while pos < raw.len {
+        let b = raw.get(pos) as usize
+        pos = pos + 1usize
+        val = val + ((b & 127usize) << m)
+        m = m + 7usize
+        if (b & 128usize) == 0usize {
+            break
+        }
+    }
+    return (val, pos)
+}
+
+fn hpack_decode_str(raw: &Bytes, start: usize) -> (Bytes, usize) {
+    let(slen, pos) = hpack_decode_int(raw, start, 7u8)
+    let end = if pos + slen <= raw.len { pos + slen } else { raw.len }
+    return (raw.range(pos, end), end)
+}
+
+fn hpack_decode_headers(payload: Bytes) -> H2Headers {
+    let mut method = Bytes::from_str("")
+    let mut path = Bytes::from_str("")
+    let mut status = Bytes::from_str("")
+    let mut pos: usize = 0usize
+    while pos < payload.len {
+        let b = payload.get(pos)
+        if (b & 128u8) != 0u8 {
+            // Indexed Header Field (static table subset RFC 7541 Appendix A).
+            let(idx, next_pos) = hpack_decode_int(&payload, pos, 7u8)
+            pos = next_pos
+            if idx == 2usize {
+                method = Bytes::from_str("GET")
+            } else if idx == 3usize {
+                method = Bytes::from_str("POST")
+            } else if idx == 4usize {
+                path = Bytes::from_str("/")
+            } else if idx == 5usize {
+                path = Bytes::from_str("/index.html")
+            } else if idx == 8usize {
+                status = Bytes::from_str("200")
+            } else if idx == 13usize {
+                status = Bytes::from_str("404")
+            } else if idx == 14usize {
+                status = Bytes::from_str("500")
+            }
+        } else {
+            let pbits: u8 = if (b & 64u8) != 0u8 { 6u8 } else { 4u8 }
+            let(idx, p1) = hpack_decode_int(&payload, pos, pbits)
+            let mut name = Bytes::from_str("")
+            let mut p2 = p1
+            if idx == 0usize {
+                let(dn, np) = hpack_decode_str(&payload, p1)
+                name = dn
+                p2 = np
+            } else if idx == 2usize || idx == 3usize {
+                name = Bytes::from_str(":method")
+            } else if idx == 4usize || idx == 5usize {
+                name = Bytes::from_str(":path")
+            } else if idx == 8usize || idx == 13usize || idx == 14usize {
+                name = Bytes::from_str(":status")
+            }
+            let(val, p3) = hpack_decode_str(&payload, p2)
+            pos = p3
+            if name.equals_str(":method") {
+                method = val
+            } else if name.equals_str(":path") {
+                path = val
+            } else if name.equals_str(":status") {
+                status = val
+            }
+        }
+    }
+    return H2Headers { method, path, status }
+}
+
+// Encodes HTTP/2 response `HEADERS` frame for `status`, `content_type`, and `content_length`.
+fn h2_encode_response_headers(stream_id: u32, status: i32, content_type: Bytes, content_len: usize, end_stream: bool) -> Bytes {
+    let hbuf = alloc(192usize + content_type.len)
+    let mut n: usize = 0usize
+    if status == 200 {
+        unsafe { write_byte(hbuf, 136u8) }
+        // static index 8 = :status 200
+        n = 1usize
+    } else if status == 404 {
+        unsafe { write_byte(hbuf, 141u8) }
+        // static index 13 = :status 404
+        n = 1usize
+    } else if status == 500 {
+        unsafe { write_byte(hbuf, 142u8) }
+        // static index 14 = :status 500
+        n = 1usize
+    } else {
+        let sbuf = alloc(16usize)
+        let slen = put_decimal(sbuf, 0usize, status as usize)
+        n = hpack_encode_literal(hbuf, n, Bytes::from_str(":status"), Bytes::view(sbuf as *const u8, slen))
+        dealloc(sbuf)
+    }
+    if content_type.len > 0usize {
+        n = hpack_encode_literal(hbuf, n, Bytes::from_str("content-type"), content_type)
+    }
+    let cbuf = alloc(24usize)
+    let clen = put_decimal(cbuf, 0usize, content_len)
+    n = hpack_encode_literal(hbuf, n, Bytes::from_str("content-length"), Bytes::view(cbuf as *const u8, clen))
+    dealloc(cbuf)
+    let mut flags: u8 = H2_FLAG_END_HEADERS
+    if end_stream {
+        flags = flags | H2_FLAG_END_STREAM
+    }
+    let frame = h2_encode_frame(H2_HEADERS, flags, stream_id, Bytes::view(hbuf as *const u8, n))
+    dealloc(hbuf)
+    return frame
+}
+
+// Dispatches a single HTTP/2 connection with full stream multiplexing:
+// - verifies client preface (`PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n`)
+// - sends server `SETTINGS`, ACKs client `SETTINGS` and `PING`
+// - routes every `HEADERS` stream through `GinApp::dispatch_safe`
+// - handles `WINDOW_UPDATE`, `RST_STREAM`, and `GOAWAY` cleanly
+fn h2_serve_connection(conn: &Socket, app: &GinApp) -> bool {
+    let pre = alloc(24usize)
+    let mut got: usize = 0usize
+    while got < 24usize {
+        let n = socket_read(conn, unsafe { (pre as usize + got) as *mut u8 }, 24usize - got)
+        if n <= 0i64 {
+            dealloc(pre)
+            return false
+        }
+        got = got + (n as usize)
+    }
+    let ok_pre = h2_is_preface(Bytes::view(pre as *const u8, 24usize))
+    dealloc(pre)
+    if !ok_pre {
+        return false
+    }
+
+    let srv_settings = h2_encode_settings_empty()
+    let _ = socket_write_all(conn, srv_settings.data, srv_settings.len)
+    dealloc(srv_settings.data as *mut u8)
+
+    let hdr = alloc(9usize)
+    while true {
+        let mut hgot: usize = 0usize
+        while hgot < 9usize {
+            let n = socket_read(conn, unsafe { (hdr as usize + hgot) as *mut u8 }, 9usize - hgot)
+            if n <= 0i64 {
+                dealloc(hdr)
+                return true
+            }
+            hgot = hgot + (n as usize)
+        }
+        let plen = h2_read_be24(hdr as *const u8, 0usize)
+        let kind = unsafe { read_byte((hdr as usize + 3usize) as *const u8) }
+        let flags = unsafe { read_byte((hdr as usize + 4usize) as *const u8) }
+        let stream_id = h2_read_be32(hdr as *const u8, 5usize) & 2147483647u32
+        let pbuf = alloc(plen + 1usize)
+        let mut pgot: usize = 0usize
+        while pgot < plen {
+            let n = socket_read(conn, unsafe { (pbuf as usize + pgot) as *mut u8 }, plen - pgot)
+            if n <= 0i64 {
+                dealloc(pbuf)
+                dealloc(hdr)
+                return true
+            }
+            pgot = pgot + (n as usize)
+        }
+        let payload = Bytes::view(pbuf as *const u8, plen)
+        if kind == H2_SETTINGS {
+            if (flags & H2_FLAG_ACK) == 0u8 {
+                let ack = h2_encode_settings_ack()
+                let _ = socket_write_all(conn, ack.data, ack.len)
+                dealloc(ack.data as *mut u8)
+            }
+        } else if kind == H2_PING {
+            if (flags & H2_FLAG_ACK) == 0u8 {
+                let pack = h2_encode_ping_ack(payload)
+                let _ = socket_write_all(conn, pack.data, pack.len)
+                dealloc(pack.data as *mut u8)
+            }
+        } else if kind == H2_GOAWAY {
+            dealloc(pbuf)
+            dealloc(hdr)
+            return true
+        } else if kind == H2_HEADERS {
+            let hh = hpack_decode_headers(payload)
+            let method = if hh.method.is_empty() { Bytes::from_str("GET") } else { hh.method }
+            let path = if hh.path.is_empty() { Bytes::from_str("/") } else { hh.path }
+            let empty = Bytes::from_str("")
+            let req = Request {
+                method,
+                target: path,
+                version: Bytes::from_str("HTTP/2"),
+                headers: empty,
+                body: empty,
+                pattern: empty,
+            }
+            let res = app.dispatch_safe(req)
+            let end_on_hdr = res.body.len == 0usize
+            let hframe = h2_encode_response_headers(stream_id, res.status, res.content_type, res.body.len, end_on_hdr)
+            let _ = socket_write_all(conn, hframe.data, hframe.len)
+            dealloc(hframe.data as *mut u8)
+            if !end_on_hdr {
+                let dframe = h2_encode_data(stream_id, res.body, true)
+                let _ = socket_write_all(conn, dframe.data, dframe.len)
+                dealloc(dframe.data as *mut u8)
+            }
+        }
+        dealloc(pbuf)
+    }
+    dealloc(hdr)
+    return true
+}

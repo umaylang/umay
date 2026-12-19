@@ -82,3 +82,88 @@ fn gin_mw_trace(c: &mut GinContext) {
     c.set_header("traceparent", tp)
     c.next()
 }
+
+// Batched OpenTelemetry JSON exporter sending spans via HTTP `POST /v1/traces`.
+struct OtelExporter {
+    ip: &str,
+    port: u16,
+    buf: *mut u8,
+    len: usize,
+    cap: usize,
+    span_count: usize,
+}
+
+impl OtelExporter {
+    fn new(ip: &str, port: u16) -> OtelExporter {
+        let cap = 4096usize
+        let buf = alloc(cap)
+        let n = put_text(buf, 0usize, Bytes::from_str(r#"{"spans":["#))
+        return OtelExporter { ip, port, buf, len: n, cap, span_count: 0usize }
+    }
+
+    fn record_span(&mut self, name, trace_id, span_id: Bytes, status_code, duration_ms: i64) {
+        let span = otel_span_json(name, trace_id, span_id, status_code, duration_ms)
+        let need = self.len + span.len + 8usize
+        if need > self.cap {
+            let mut new_cap = self.cap * 2usize
+            while new_cap < need {
+                new_cap = new_cap * 2usize
+            }
+            let fresh = alloc(new_cap)
+            unsafe { copy_bytes(self.buf, fresh, self.len) }
+            dealloc(self.buf)
+            self.buf = fresh
+            self.cap = new_cap
+        }
+        if self.span_count > 0usize {
+            unsafe { write_byte((self.buf as usize + self.len) as *mut u8, ',' as u8) }
+            self.len = self.len + 1usize
+        }
+        self.len = put_text(self.buf, self.len, span)
+        self.span_count = self.span_count + 1usize
+    }
+
+    fn flush_http(&mut self) -> bool {
+        if self.span_count == 0usize {
+            return true
+        }
+        let body_len = put_text(self.buf, self.len, Bytes::from_str("]}"))
+        let body = Bytes::view(self.buf as *const u8, body_len)
+        let sock = tcp_connect(self.ip, self.port)
+        if socket_is_closed(&sock) {
+            return false
+        }
+        let req_buf = alloc(256usize + body.len)
+        let mut n = put_text(req_buf, 0usize, Bytes::from_str("POST /v1/traces HTTP/1.1\r\nHost: "))
+        n = put_text(req_buf, n, Bytes::from_str(self.ip))
+        n = put_text(req_buf, n, Bytes::from_str("\r\nContent-Type: application/json\r\nContent-Length: "))
+        n = put_decimal(req_buf, n, body.len)
+        n = put_text(req_buf, n, Bytes::from_str("\r\nConnection: close\r\n\r\n"))
+        n = put_text(req_buf, n, body)
+        let sent = socket_write_all(&sock, req_buf as *const u8, n)
+        dealloc(req_buf)
+        if !sent {
+            socket_close(&sock)
+            return false
+        }
+        let resp = alloc(256usize)
+        let got = socket_read(&sock, resp, 256usize)
+        socket_close(&sock)
+        let mut ok = false
+        if got >= 12i64 {
+            let rv = Bytes::view(resp as *const u8, got as usize)
+            let code = parse_decimal(rv.range(9usize, 12usize))
+            ok = code >= 200i64 && code < 300i64
+        }
+        dealloc(resp)
+        if ok {
+            self.len = put_text(self.buf, 0usize, Bytes::from_str(r#"{"spans":["#))
+            self.span_count = 0usize
+        }
+        return ok
+    }
+
+    fn close(self) {
+        dealloc(self.buf)
+    }
+}

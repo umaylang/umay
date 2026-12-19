@@ -67,3 +67,104 @@ fn s3_authorization_header(access_key, scope, signed_headers, signature: &str) -
     unsafe { write_byte((buf as usize + n) as *mut u8, 0u8) }
     return Bytes::view(buf as *const u8, n)
 }
+
+// S3-compatible HTTP client supporting AWS S3, MinIO, Cloudflare R2, and Backblaze B2.
+struct S3Client {
+    ip: &str,
+    port: u16,
+    access_key: &str,
+    secret_key: &str,
+    region: &str,
+    bucket: &str,
+}
+
+impl S3Client {
+    fn new(ip: &str, port: u16, access_key, secret_key, region, bucket: &str) -> S3Client =
+        S3Client { ip, port, access_key, secret_key, region, bucket }
+
+    fn request(&self, method, key: &str, body: Bytes, content_type, amz_date, date_short: &str) -> Option<i32> {
+        let sock = tcp_connect(self.ip, self.port)
+        if socket_is_closed(&sock) {
+            return Option::None
+        }
+        let body_hash = s3_sha256_hex(&body)
+        let sk = s3_sigv4_signing_key(self.secret_key, date_short, self.region, "s3")
+        let scope_buf = alloc(64usize + Bytes::from_str(date_short).len + Bytes::from_str(self.region).len)
+        let mut sl = put_text(scope_buf, 0usize, Bytes::from_str(date_short))
+        sl = put_text(scope_buf, sl, Bytes::from_str("/"))
+        sl = put_text(scope_buf, sl, Bytes::from_str(self.region))
+        sl = put_text(scope_buf, sl, Bytes::from_str("/s3/aws4_request"))
+        unsafe { write_byte((scope_buf as usize + sl) as *mut u8, 0u8) }
+        let sig = s3_sigv4_signature(&sk, &body_hash)
+        dealloc(sk.data as *mut u8)
+        let auth = s3_authorization_header(
+            self.access_key,
+            unsafe { scope_buf as &str },
+            "host;x-amz-content-sha256;x-amz-date",
+            unsafe { sig.data as &str },
+        )
+        dealloc(scope_buf)
+
+        let req_buf = alloc(512usize + body.len + auth.len)
+        let mut n = put_text(req_buf, 0usize, Bytes::from_str(method))
+        n = put_text(req_buf, n, Bytes::from_str(" /"))
+        n = put_text(req_buf, n, Bytes::from_str(self.bucket))
+        n = put_text(req_buf, n, Bytes::from_str("/"))
+        n = put_text(req_buf, n, Bytes::from_str(key))
+        n = put_text(req_buf, n, Bytes::from_str(" HTTP/1.1\r\nHost: "))
+        n = put_text(req_buf, n, Bytes::from_str(self.ip))
+        n = put_text(req_buf, n, Bytes::from_str("\r\nAuthorization: "))
+        n = put_text(req_buf, n, auth)
+        n = put_text(req_buf, n, Bytes::from_str("\r\nx-amz-date: "))
+        n = put_text(req_buf, n, Bytes::from_str(amz_date))
+        n = put_text(req_buf, n, Bytes::from_str("\r\nx-amz-content-sha256: "))
+        n = put_text(req_buf, n, body_hash)
+        if Bytes::from_str(content_type).len > 0usize {
+            n = put_text(req_buf, n, Bytes::from_str("\r\nContent-Type: "))
+            n = put_text(req_buf, n, Bytes::from_str(content_type))
+        }
+        n = put_text(req_buf, n, Bytes::from_str("\r\nContent-Length: "))
+        n = put_decimal(req_buf, n, body.len)
+        n = put_text(req_buf, n, Bytes::from_str("\r\nConnection: close\r\n\r\n"))
+        if body.len > 0usize {
+            n = put_text(req_buf, n, body)
+        }
+        dealloc(body_hash.data as *mut u8)
+        dealloc(sig.data as *mut u8)
+        dealloc(auth.data as *mut u8)
+        let sent = socket_write_all(&sock, req_buf as *const u8, n)
+        dealloc(req_buf)
+        if !sent {
+            socket_close(&sock)
+            return Option::None
+        }
+        let resp = alloc(1024usize)
+        let got = socket_read(&sock, resp, 1024usize)
+        socket_close(&sock)
+        if got < 12i64 {
+            dealloc(resp)
+            return Option::None
+        }
+        let rv = Bytes::view(resp as *const u8, got as usize)
+        let code = parse_decimal(rv.range(9usize, 12usize))
+        dealloc(resp)
+        if code < 0i64 {
+            return Option::None
+        }
+        return Option::Some(code as i32)
+    }
+
+    fn put_object(&self, key: &str, body: Bytes, content_type, amz_date, date_short: &str) -> bool {
+        let Option::Some(code) = self.request("PUT", key, body, content_type, amz_date, date_short) else {
+            return false
+        }
+        return code >= 200 && code < 300
+    }
+
+    fn delete_object(&self, key, amz_date, date_short: &str) -> bool {
+        let Option::Some(code) = self.request("DELETE", key, Bytes::from_str(""), "", amz_date, date_short) else {
+            return false
+        }
+        return code >= 200 && code < 300
+    }
+}

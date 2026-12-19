@@ -88,3 +88,89 @@ fn kafka_encode_produce_req(correlation_id: u32, client_id, topic: &str, partiti
     }
     return Bytes::view(buf as *const u8, 4usize + body_len)
 }
+
+// Persistent TCP client for Kafka binary wire protocol requests.
+struct KafkaClient {
+    sock: Socket,
+    next_corr: u32,
+}
+
+impl KafkaClient {
+    fn connect(ip: &str, port: u16) -> Option<KafkaClient> {
+        let sock = tcp_connect(ip, port)
+        if socket_is_closed(&sock) {
+            return Option::None
+        }
+        let _ = socket_set_nodelay(&sock)
+        return Option::Some(KafkaClient { sock, next_corr: 1u32 })
+    }
+
+    fn send_and_read(&self, frame: Bytes) -> Option<Bytes> {
+        if !socket_write_all(&self.sock, frame.data, frame.len) {
+            return Option::None
+        }
+        let hdr = alloc(4usize)
+        let mut got: usize = 0usize
+        while got < 4usize {
+            let n = socket_read(&self.sock, unsafe { (hdr as usize + got) as *mut u8 }, 4usize - got)
+            if n <= 0i64 {
+                dealloc(hdr)
+                return Option::None
+            }
+            got = got + (n as usize)
+        }
+        let hv = Bytes::view(hdr as *const u8, 4usize)
+        let body_len = kafka_read_frame_len(&hv) as usize
+        dealloc(hdr)
+        let buf = alloc(4usize + body_len)
+        kafka_write_be32(buf, 0usize, body_len as u32)
+        let mut bgot: usize = 0usize
+        while bgot < body_len {
+            let n = socket_read(&self.sock, unsafe { (buf as usize + 4usize + bgot) as *mut u8 }, body_len - bgot)
+            if n <= 0i64 {
+                dealloc(buf)
+                return Option::None
+            }
+            bgot = bgot + (n as usize)
+        }
+        return Option::Some(Bytes::view(buf as *const u8, 4usize + body_len))
+    }
+
+    fn api_versions(&mut self, client_id: &str) -> Option<i32> {
+        let corr = self.next_corr
+        self.next_corr = corr + 1u32
+        let req = kafka_encode_api_versions_req(corr, client_id)
+        let reply = self.send_and_read(req)
+        dealloc(req.data as *mut u8)
+        let Option::Some(resp) = reply else {
+            return Option::None
+        }
+        let got_corr = kafka_read_i32_be(&resp, 4usize) as u32
+        dealloc(resp.data as *mut u8)
+        if got_corr != corr {
+            return Option::None
+        }
+        return Option::Some(corr as i32)
+    }
+
+    fn produce(&mut self, client_id, topic: &str, partition: u32, payload: Bytes) -> Option<i32> {
+        let corr = self.next_corr
+        self.next_corr = corr + 1u32
+        let req = kafka_encode_produce_req(corr, client_id, topic, partition, payload)
+        let reply = self.send_and_read(req)
+        dealloc(req.data as *mut u8)
+        let Option::Some(resp) = reply else {
+            return Option::None
+        }
+        let got_corr = kafka_read_i32_be(&resp, 4usize) as u32
+        dealloc(resp.data as *mut u8)
+        if got_corr != corr {
+            return Option::None
+        }
+        return Option::Some(corr as i32)
+    }
+
+    fn close(self) {
+        socket_close(&self.sock)
+    }
+}
