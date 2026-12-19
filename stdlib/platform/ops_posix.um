@@ -4,6 +4,7 @@
 // `UMAY_SIG_SETMASK`) live in `ops_linux.um` and `ops_macos.um`.
 
 extern fn "poll" umay_c_poll(fds: *mut u8, nfds: usize, timeout: i32) -> i32
+extern fn "fcntl" umay_c_fcntl(fd: isize, cmd: i32, arg: i32) -> i32
 extern fn "sigemptyset" umay_c_sigemptyset(set: *mut u8) -> i32
 extern fn "sigaddset" umay_c_sigaddset(set: *mut u8, signum: i32) -> i32
 extern fn "sigismember" umay_c_sigismember(set: *const u8, signum: i32) -> i32
@@ -86,6 +87,31 @@ fn umay_ops_wait_accept(fd: isize, timeout_ms: i32) -> i32 {
         return 1
     }
     return 0
+}
+
+// Marks a socket descriptor non-blocking (`O_NONBLOCK`).
+fn umay_ops_set_nonblock(fd: isize) -> bool {
+    let flags = umay_c_fcntl(fd, UMAY_F_GETFL, 0)
+    if flags < 0 {
+        return false
+    }
+    return umay_c_fcntl(fd, UMAY_F_SETFL, flags | UMAY_O_NONBLOCK) == 0
+}
+
+// True when the last socket error means "try again later" (`EAGAIN`/`EWOULDBLOCK`).
+fn umay_ops_is_wouldblock() -> bool {
+    let err = last_error()
+    return err == UMAY_EAGAIN || err == UMAY_EWOULDBLOCK
+}
+
+// Multiplexes `nfds` `struct pollfd` entries (8 bytes each) with `timeout_ms`.
+// Returns the ready count, `0` on timeout/EINTR, or `-1` on hard error.
+fn umay_ops_poll_fds(fds: *mut u8, nfds: usize, timeout_ms: i32) -> i32 {
+    let rc = umay_c_poll(fds, nfds, timeout_ms)
+    if rc < 0 && last_error() == UMAY_EINTR {
+        return 0
+    }
+    return rc
 }
 
 // Consumes any pending SIGINT/SIGTERM so restoring the mask does not immediately

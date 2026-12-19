@@ -235,6 +235,111 @@ fn gin_mw_no_cache(c: &mut GinContext) {
     c.set_header_str("Cache-Control", "no-store")
 }
 
+// Built-in middleware: propagates `X-Request-Id` or generates a monotonic ID.
+fn gin_mw_request_id(c: &mut GinContext) {
+    match c.header("x-request-id") {
+        Option::Some(existing) => c.set_header("X-Request-Id", existing),
+        Option::None => {
+            let buf = alloc(24usize)
+            let now = monotonic_ms()
+            let n = put_decimal(buf, 0usize, (if now < 0i64 { 0i64 } else { now }) as usize)
+            c.set_header("X-Request-Id", Bytes::view(buf as *const u8, n))
+            dealloc(buf)
+        }
+    }
+}
+
+// Built-in middleware: rejects request bodies larger than 64 KiB with 413 JSON.
+fn gin_mw_body_limit_64k(c: &mut GinContext) {
+    if c.body().len >(HTTP_MAX_REQUEST as usize) {
+        c.abort_with_json(413, "payload too large")
+    }
+}
+
+// Per-connection state for the single-process `poll()` event loop.
+struct GinPollConn {
+    fd: isize,
+    buf: *mut u8,
+    len: usize,
+    last_ms: i64,
+}
+
+// Checks whether `buf[0..len]` holds a complete HTTP/1.1 request.
+// Returns `1` when complete, `0` when more bytes are needed, `-1` when oversized.
+fn gin_request_complete(buf: *const u8, len: usize, cap: usize) -> i32 {
+    if len == 0usize {
+        return 0
+    }
+    let view = Bytes::view(buf, len)
+    let head_end = match view.find_slice(Bytes::from_str("\r\n\r\n"), 0usize) {
+        Option::Some(i) => i,
+        Option::None => {
+            if len >= cap {
+                return -1
+            }
+            return 0
+        }
+    }
+    let body_start = head_end + 4usize
+    let line_end = match view.end_of_line(0usize) {
+        Option::Some(i) => i,
+        Option::None => return 1,
+    }
+    let headers = view.range(line_end + 2usize, head_end)
+    let declared = content_length(&headers)
+    if declared >= 0i64 {
+        let total = body_start + (declared as usize)
+        if total > cap {
+            return -1
+        }
+        if len >= total {
+            return 1
+        }
+        return 0
+    }
+    let te = match header_value(&headers, "transfer-encoding") {
+        Option::Some(v) => v,
+        Option::None => return 1,
+    }
+    if has_token(te, "chunked") {
+        let tail = view.from(body_start)
+        if tail.find_slice(Bytes::from_str("0\r\n\r\n"), 0usize).is_some() {
+            return 1
+        }
+        if len >= cap {
+            return -1
+        }
+        return 0
+    }
+    return 1
+}
+
+fn gin_poll_close_slot(conns: *mut u8, pfds: *mut u8, slot: usize) {
+    let conn_elem = sizeof(GinPollConn)
+    let ptr = unsafe { (conns as usize + slot * conn_elem) as *mut GinPollConn }
+    let c = unsafe { *ptr }
+    if c.fd >= 0isize {
+        let s = Socket { fd: c.fd }
+        socket_close(&s)
+    }
+    if unsafe { c.buf as usize } != 0usize {
+        dealloc(c.buf)
+    }
+    unsafe {
+        let wptr = (conns as usize + slot * conn_elem) as *mut GinPollConn
+        *wptr = GinPollConn {
+            fd: -1isize,
+            buf: 0 as *mut u8,
+            len: 0usize,
+            last_ms: 0i64,
+        }
+        let pfd = (pfds as usize + (slot + 1usize) * 8usize) as *mut u8
+        write_u32(pfd, 4294967295u32)
+        write_u16((pfd as usize + 4usize) as *mut u8, 0u16)
+        write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+    }
+}
+
 struct GinRoute {
     method: Bytes,
     pattern: Bytes,
@@ -555,4 +660,216 @@ impl GinApp {
         umay_ops_finish_shutdown(sig_state)
         return 0
     }
+
+    // Single-process, non-blocking `poll()`-multiplexed HTTP/1.1 keep-alive server.
+    // Handles up to `max_conns` concurrent connections without `fork()`.
+    fn serve_poll(&self, port: u16, max_conns: usize) -> i32 {
+        let cap = if max_conns == 0usize { 128usize } else { max_conns }
+        let server = tcp_socket()
+        let addr = address(port)
+        if socket_is_closed(&server) || !socket_set_reuseaddr(&server) || !socket_bind(&server, &addr) || !socket_listen(&server, 128) || !umay_ops_set_nonblock(server.fd) {
+            eprintln("gin: cannot open non-blocking port")
+            socket_close(&server)
+            release_address(addr)
+            return 1
+        }
+        release_address(addr)
+
+        let sig_state = umay_ops_block_shutdown_signals()
+        let nfds = cap + 1usize
+        let pfds = alloc(nfds * 8usize)
+        let conn_elem = sizeof(GinPollConn)
+        let conns = alloc(cap * conn_elem)
+        let date = alloc(40usize)
+        let mut date_second: i64 = -1i64
+        let req_cap = HTTP_MAX_REQUEST as usize
+
+        // Slot 0 = listening socket.
+        unsafe {
+            write_u32(pfds, server.fd as u32)
+            write_u16((pfds as usize + 4usize) as *mut u8, 1u16)
+            write_u16((pfds as usize + 6usize) as *mut u8, 0u16)
+        }
+        let mut s: usize = 0usize
+        while s < cap {
+            unsafe {
+                let p = (conns as usize + s * conn_elem) as *mut GinPollConn
+                *p = GinPollConn {
+                    fd: -1isize,
+                    buf: 0 as *mut u8,
+                    len: 0usize,
+                    last_ms: 0i64,
+                }
+                let pfd = (pfds as usize + (s + 1usize) * 8usize) as *mut u8
+                write_u32(pfd, 4294967295u32)
+                write_u16((pfd as usize + 4usize) as *mut u8, 0u16)
+                write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+            }
+            s = s + 1usize
+        }
+
+        while true {
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            let rc = umay_ops_poll_fds(pfds, nfds, 100)
+            if umay_ops_shutdown_pending(sig_state) {
+                break
+            }
+            if rc < 0 {
+                break
+            }
+            let now_ms = monotonic_ms()
+
+            // Accept any pending connections on the listening socket.
+            let listen_rev = read_u16(unsafe { (pfds as usize + 6usize) as *const u8 })
+            if (listen_rev & 1u16) != 0u16 {
+                while true {
+                    let conn = socket_accept(&server)
+                    if socket_is_closed(&conn) || (conn.fd as i32) < 0 {
+                        break
+                    }
+                    let _ = socket_set_nodelay(&conn)
+                    if !umay_ops_set_nonblock(conn.fd) {
+                        socket_close(&conn)
+                        continue
+                    }
+                    let mut placed = false
+                    let mut k: usize = 0usize
+                    while k < cap {
+                        let ptr = unsafe { (conns as usize + k * conn_elem) as *mut GinPollConn }
+                        let cur = unsafe { *ptr }
+                        if cur.fd < 0isize {
+                            let cbuf = alloc(req_cap)
+                            unsafe {
+                                let wptr = (conns as usize + k * conn_elem) as *mut GinPollConn
+                                *wptr = GinPollConn {
+                                    fd: conn.fd,
+                                    buf: cbuf,
+                                    len: 0usize,
+                                    last_ms: now_ms,
+                                }
+                                let pfd = (pfds as usize + (k + 1usize) * 8usize) as *mut u8
+                                write_u32(pfd, conn.fd as u32)
+                                write_u16((pfd as usize + 4usize) as *mut u8, 1u16)
+                                write_u16((pfd as usize + 6usize) as *mut u8, 0u16)
+                            }
+                            placed = true
+                            break
+                        }
+                        k = k + 1usize
+                    }
+                    if !placed {
+                        socket_close(&conn)
+                    }
+                }
+            }
+
+            // Service active client connections and evict idle ones (5000ms).
+            let mut i: usize = 0usize
+            while i < cap {
+                let ptr = unsafe { (conns as usize + i * conn_elem) as *mut GinPollConn }
+                let mut cur = unsafe { *ptr }
+                if cur.fd < 0isize {
+                    i = i + 1usize
+                    continue
+                }
+                let pfd_rev = read_u16(unsafe { (pfds as usize + (i + 1usize) * 8usize + 6usize) as *const u8 })
+                let mut close_it = false
+                if (pfd_rev & 24u16) != 0u16 {
+                    // POLLERR (8) or POLLHUP (16)
+                    close_it = true
+                } else if (pfd_rev & 1u16) != 0u16 {
+                    let sock = Socket { fd: cur.fd }
+                    let space = req_cap - cur.len
+                    if space == 0usize {
+                        close_it = true
+                    } else {
+                        let dst = unsafe { (cur.buf as usize + cur.len) as *mut u8 }
+                        let got = socket_read(&sock, dst, space)
+                        if got == 0i64 {
+                            close_it = true
+                        } else if got < 0i64 {
+                            if !umay_ops_is_wouldblock() {
+                                close_it = true
+                            }
+                        } else {
+                            cur.len = cur.len + (got as usize)
+                            cur.last_ms = now_ms
+                            let complete = gin_request_complete(cur.buf as *const u8, cur.len, req_cap)
+                            if complete != 0 {
+                                let start_ms = now_ms
+                                let mut method = Bytes::from_str("-")
+                                let mut path = Bytes::from_str("-")
+                                let mut res = Response::new(413)
+                                let mut keep_alive = false
+                                if complete > 0 {
+                                    let req = parse_request(Bytes::view(cur.buf as *const u8, cur.len))
+                                    if req.target().is_empty() {
+                                        let mut ctx = GinContext::new(req)
+                                        ctx.json_error(400, "bad request")
+                                        res = ctx.res
+                                    } else {
+                                        keep_alive = wants_keep_alive(&req)
+                                        method = req.method()
+                                        path = req.path()
+                                        if method.len == 0usize {
+                                            method = Bytes::from_str("-")
+                                        }
+                                        if path.len == 0usize {
+                                            path = Bytes::from_str("-")
+                                        }
+                                        res = self.dispatch(req)
+                                    }
+                                }
+                                let now = unix_now()
+                                if now != date_second {
+                                    let _ = http_date(now, date)
+                                    date_second = now
+                                }
+                                let ok = write_response(&sock, &res, Bytes::view(date as *const u8, 29usize), keep_alive)
+                                if log_enabled() {
+                                    let mut elapsed = monotonic_ms() - start_ms
+                                    if elapsed < 0i64 {
+                                        elapsed = 0i64
+                                    }
+                                    write_request_log(&method, &path, res.status, elapsed)
+                                }
+                                if !ok || !keep_alive {
+                                    close_it = true
+                                } else {
+                                    cur.len = 0usize
+                                    cur.last_ms = monotonic_ms()
+                                }
+                            }
+                            unsafe {
+                                let wptr = (conns as usize + i * conn_elem) as *mut GinPollConn
+                                *wptr = cur
+                            }
+                        }
+                    }
+                } else if now_ms - cur.last_ms > 5000i64 {
+                    close_it = true
+                }
+                if close_it {
+                    gin_poll_close_slot(conns, pfds, i)
+                }
+                i = i + 1usize
+            }
+        }
+
+        let mut c: usize = 0usize
+        while c < cap {
+            gin_poll_close_slot(conns, pfds, c)
+            c = c + 1usize
+        }
+        dealloc(date)
+        dealloc(conns)
+        dealloc(pfds)
+        socket_close(&server)
+        umay_ops_finish_shutdown(sig_state)
+        return 0
+    }
+
+    fn serve_poll_default(&self, port: u16) -> i32 = self.serve_poll(port, 128usize)
 }

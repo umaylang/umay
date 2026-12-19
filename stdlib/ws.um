@@ -1,0 +1,327 @@
+// RFC 6455 WebSocket handshake and frame helpers, written in pure UMAY.
+//
+// Includes:
+// - SHA-1 (FIPS 180-4) and standard Base64 (RFC 4648) for `Sec-WebSocket-Accept`
+// - HTTP 101 Switching Protocols upgrade detection and response builder
+// - Frame encoder/decoder supporting masked & unmasked payloads (7/16/64-bit)
+
+const WS_OP_CONT: u8 = 0u8
+const WS_OP_TEXT: u8 = 1u8
+const WS_OP_BINARY: u8 = 2u8
+const WS_OP_CLOSE: u8 = 8u8
+const WS_OP_PING: u8 = 9u8
+const WS_OP_PONG: u8 = 10u8
+
+fn ws_rotl(x, n: u32) -> u32 = (x << n) | (x >> (32u32 - n))
+
+fn ws_read_be32(buf: *const u8, off: usize) -> u32 {
+    let b0 = unsafe { read_byte((buf as usize + off) as *const u8) } as u32
+    let b1 = unsafe { read_byte((buf as usize + off + 1usize) as *const u8) } as u32
+    let b2 = unsafe { read_byte((buf as usize + off + 2usize) as *const u8) } as u32
+    let b3 = unsafe { read_byte((buf as usize + off + 3usize) as *const u8) } as u32
+    return (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3
+}
+
+fn ws_write_be32(buf: *mut u8, off: usize, val: u32) {
+    unsafe {
+        write_byte((buf as usize + off) as *mut u8, (val >> 24u32) as u8)
+        write_byte((buf as usize + off + 1usize) as *mut u8, (val >> 16u32) as u8)
+        write_byte((buf as usize + off + 2usize) as *mut u8, (val >> 8u32) as u8)
+        write_byte((buf as usize + off + 3usize) as *mut u8, val as u8)
+    }
+}
+
+// Computes SHA-1 digest (20 bytes) of `data` into `out`.
+fn ws_sha1(data: &Bytes, out: *mut u8) {
+    let mut h0: u32 = 1732584193u32
+    let mut h1: u32 = 4023233417u32
+    let mut h2: u32 = 2562383102u32
+    let mut h3: u32 = 271733878u32
+    let mut h4: u32 = 3285377520u32
+
+    let rem = (data.len + 9usize) % 64usize
+    let pad = if rem == 0usize { 0usize } else { 64usize - rem }
+    let total = data.len + 9usize + pad
+    let msg = alloc(total)
+    let mut z: usize = 0usize
+    while z < total {
+        unsafe { write_byte((msg as usize + z) as *mut u8, 0u8) }
+        z = z + 1usize
+    }
+    if data.len > 0usize {
+        unsafe { copy_bytes(data.data as *mut u8, msg, data.len) }
+    }
+    unsafe { write_byte((msg as usize + data.len) as *mut u8, 128u8) }
+    let bit_len = (data.len as u64) * 8u64
+    let mut bi: usize = 0usize
+    while bi < 8usize {
+        let shift = ((7usize - bi) * 8usize) as u64
+        unsafe { write_byte((msg as usize + total - 8usize + bi) as *mut u8, (bit_len >> shift) as u8) }
+        bi = bi + 1usize
+    }
+
+    let w = alloc(320usize)
+    let mut off: usize = 0usize
+    while off < total {
+        let mut i: usize = 0usize
+        while i < 16usize {
+            let word = ws_read_be32(msg as *const u8, off + i * 4usize)
+            unsafe { write_u32((w as usize + i * 4usize) as *mut u8, word) }
+            i = i + 1usize
+        }
+        while i < 80usize {
+            let w3 = read_u32(unsafe { (w as usize + (i - 3usize) * 4usize) as *const u8 })
+            let w8 = read_u32(unsafe { (w as usize + (i - 8usize) * 4usize) as *const u8 })
+            let w14 = read_u32(unsafe { (w as usize + (i - 14usize) * 4usize) as *const u8 })
+            let w16 = read_u32(unsafe { (w as usize + (i - 16usize) * 4usize) as *const u8 })
+            let val = ws_rotl(w3 ^ w8 ^ w14 ^ w16, 1u32)
+            unsafe { write_u32((w as usize + i * 4usize) as *mut u8, val) }
+            i = i + 1usize
+        }
+
+        let mut a = h0
+        let mut b = h1
+        let mut c = h2
+        let mut d = h3
+        let mut e = h4
+        let mut t: usize = 0usize
+        while t < 80usize {
+            let mut f: u32 = 0u32
+            let mut k: u32 = 0u32
+            if t < 20usize {
+                f = (b & c) | ((!b) & d)
+                k = 1518500249u32
+            } else if t < 40usize {
+                f = b ^ c ^ d
+                k = 1859775393u32
+            } else if t < 60usize {
+                f = (b & c) | (b & d) | (c & d)
+                k = 2400959708u32
+            } else {
+                f = b ^ c ^ d
+                k = 3395469782u32
+            }
+            let wt = read_u32(unsafe { (w as usize + t * 4usize) as *const u8 })
+            let temp = ws_rotl(a, 5u32) + f + e + k + wt
+            e = d
+            d = c
+            c = ws_rotl(b, 30u32)
+            b = a
+            a = temp
+            t = t + 1usize
+        }
+
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        off = off + 64usize
+    }
+    dealloc(w)
+    dealloc(msg)
+
+    ws_write_be32(out, 0usize, h0)
+    ws_write_be32(out, 4usize, h1)
+    ws_write_be32(out, 8usize, h2)
+    ws_write_be32(out, 12usize, h3)
+    ws_write_be32(out, 16usize, h4)
+}
+
+fn ws_b64_char(v: u32) -> u8 {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" as *const u8
+    return unsafe { read_byte((alpha as usize + (v as usize)) as *const u8) }
+}
+
+// Standard Base64 encoding (with `=` padding) for RFC 6455 accept keys.
+fn ws_base64_encode(src: &Bytes, out: *mut u8) -> usize {
+    let mut i: usize = 0usize
+    let mut n: usize = 0usize
+    while i < src.len {
+        let left = src.len - i
+        let mut v = (src.get(i) as u32) << 16u32
+        if left > 1usize {
+            v = v | ((src.get(i + 1usize) as u32) << 8u32)
+        }
+        if left > 2usize {
+            v = v | (src.get(i + 2usize) as u32)
+        }
+        let chars: usize = if left > 2usize { 4usize } else { left + 1usize }
+        let mut j: usize = 0usize
+        while j < chars {
+            let shift = ((18usize - j * 6usize) as u32)
+            unsafe { write_byte((out as usize + n) as *mut u8, ws_b64_char((v >> shift) & 63u32)) }
+            n = n + 1usize
+            j = j + 1usize
+        }
+        while j < 4usize {
+            unsafe { write_byte((out as usize + n) as *mut u8, '=' as u8) }
+            n = n + 1usize
+            j = j + 1usize
+        }
+        i = i + 3usize
+    }
+    return n
+}
+
+// True when `req` asks to upgrade the HTTP connection to WebSocket.
+fn ws_is_upgrade(req: &Request) -> bool {
+    let up = match req.header("upgrade") {
+        Option::Some(v) => v,
+        Option::None => return false,
+    }
+    let conn = match req.header("connection") {
+        Option::Some(v) => v,
+        Option::None => return false,
+    }
+    return has_token(up, "websocket") && has_token(conn, "upgrade") && req.header("sec-websocket-key").is_some()
+}
+
+// Computes the RFC 6455 `Sec-WebSocket-Accept` response header value.
+fn ws_accept_key(sec_key: Bytes) -> Bytes {
+    let guid = Bytes::from_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    let trimmed = trim(sec_key)
+    let buf = alloc(trimmed.len + guid.len)
+    if trimmed.len > 0usize {
+        unsafe { copy_bytes(trimmed.data as *mut u8, buf, trimmed.len) }
+    }
+    unsafe { copy_bytes(guid.data as *mut u8, (buf as usize + trimmed.len) as *mut u8, guid.len) }
+    let combined = Bytes::view(buf as *const u8, trimmed.len + guid.len)
+    let digest = alloc(20usize)
+    ws_sha1(&combined, digest)
+    dealloc(buf)
+    let encoded = alloc(32usize)
+    let dview = Bytes::view(digest as *const u8, 20usize)
+    let out_len = ws_base64_encode(&dview, encoded)
+    dealloc(digest)
+    return Bytes::view(encoded as *const u8, out_len)
+}
+
+// Builds the HTTP `101 Switching Protocols` response for a valid WebSocket upgrade.
+fn ws_upgrade_response(req: &Request) -> Option<Response> {
+    if !ws_is_upgrade(req) {
+        return Option::None
+    }
+    let key = match req.header("sec-websocket-key") {
+        Option::Some(k) => k,
+        Option::None => return Option::None,
+    }
+    let accept = ws_accept_key(key)
+    let res = Response::new(101)
+        .with_header("Upgrade", Bytes::from_str("websocket"))
+        .with_header("Connection", Bytes::from_str("Upgrade"))
+        .with_header("Sec-WebSocket-Accept", accept)
+    return Option::Some(res)
+}
+
+struct WsFrame {
+    opcode: u8,
+    fin: bool,
+    payload: Bytes,
+    total_len: usize,
+}
+
+// Decodes one RFC 6455 frame from `raw`, unmasking client payloads into a fresh buffer.
+fn ws_decode_frame(raw: Bytes) -> Option<WsFrame> {
+    if raw.len < 2usize {
+        return Option::None
+    }
+    let b0 = raw.get(0usize)
+    let b1 = raw.get(1usize)
+    let fin = (b0 & 128u8) != 0u8
+    let opcode = b0 & 15u8
+    let masked = (b1 & 128u8) != 0u8
+    let len7 = (b1 & 127u8) as usize
+
+    let mut pos: usize = 2usize
+    let mut payload_len: usize = len7
+    if len7 == 126usize {
+        if raw.len < 4usize {
+            return Option::None
+        }
+        payload_len = ((raw.get(2usize) as usize) << 8usize) | (raw.get(3usize) as usize)
+        pos = 4usize
+    } else if len7 == 127usize {
+        if raw.len < 10usize {
+            return Option::None
+        }
+        payload_len = 0usize
+        let mut li: usize = 0usize
+        while li < 8usize {
+            payload_len = (payload_len << 8usize) | (raw.get(2usize + li) as usize)
+            li = li + 1usize
+        }
+        pos = 10usize
+    }
+
+    let mask_off = pos
+    if masked {
+        if raw.len < pos + 4usize {
+            return Option::None
+        }
+        pos = pos + 4usize
+    }
+    if raw.len < pos + payload_len {
+        return Option::None
+    }
+
+    let out = alloc(payload_len + 1usize)
+    let mut i: usize = 0usize
+    while i < payload_len {
+        let mut byte = raw.get(pos + i)
+        if masked {
+            byte = byte ^ raw.get(mask_off + (i % 4usize))
+        }
+        unsafe { write_byte((out as usize + i) as *mut u8, byte) }
+        i = i + 1usize
+    }
+    unsafe { write_byte((out as usize + payload_len) as *mut u8, 0u8) }
+    return Option::Some(WsFrame {
+        opcode,
+        fin,
+        payload: Bytes::view(out as *const u8, payload_len),
+        total_len: pos + payload_len,
+    })
+}
+
+// Encodes an unmasked server-to-client RFC 6455 frame.
+fn ws_encode_frame(opcode: u8, payload: Bytes) -> Bytes {
+    let mut hdr_len: usize = 2usize
+    if payload.len > 65535usize {
+        hdr_len = 10usize
+    } else if payload.len >= 126usize {
+        hdr_len = 4usize
+    }
+    let total = hdr_len + payload.len
+    let buf = alloc(total)
+    unsafe { write_byte(buf, 128u8 | (opcode & 15u8)) }
+    if payload.len < 126usize {
+        unsafe { write_byte((buf as usize + 1usize) as *mut u8, payload.len as u8) }
+    } else if payload.len <= 65535usize {
+        unsafe {
+            write_byte((buf as usize + 1usize) as *mut u8, 126u8)
+            write_byte((buf as usize + 2usize) as *mut u8, (payload.len >> 8usize) as u8)
+            write_byte((buf as usize + 3usize) as *mut u8, payload.len as u8)
+        }
+    } else {
+        unsafe { write_byte((buf as usize + 1usize) as *mut u8, 127u8) }
+        let mut li: usize = 0usize
+        while li < 8usize {
+            let shift = ((7usize - li) * 8usize) as u64
+            unsafe { write_byte((buf as usize + 2usize + li) as *mut u8, ((payload.len as u64) >> shift) as u8) }
+            li = li + 1usize
+        }
+    }
+    if payload.len > 0usize {
+        unsafe { copy_bytes(payload.data as *mut u8, (buf as usize + hdr_len) as *mut u8, payload.len) }
+    }
+    return Bytes::view(buf as *const u8, total)
+}
+
+fn ws_encode_text(text: &str) -> Bytes = ws_encode_frame(WS_OP_TEXT, Bytes::from_str(text))
+
+fn ws_encode_text_bytes(payload: Bytes) -> Bytes = ws_encode_frame(WS_OP_TEXT, payload)
+
+fn ws_encode_pong(payload: Bytes) -> Bytes = ws_encode_frame(WS_OP_PONG, payload)
+
+fn ws_encode_close() -> Bytes = ws_encode_frame(WS_OP_CLOSE, Bytes::from_str(""))

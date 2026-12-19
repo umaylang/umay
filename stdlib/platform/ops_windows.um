@@ -20,3 +20,15 @@ fn umay_ops_wait_accept(_fd: isize, _timeout_ms: i32) -> i32 {
 fn umay_ops_finish_shutdown(_state: *mut u8) {
     return
 }
+
+fn umay_ops_set_nonblock(_fd: isize) -> bool {
+    return false
+}
+
+fn umay_ops_is_wouldblock() -> bool {
+    return false
+}
+
+fn umay_ops_poll_fds(_fds: *mut u8, _nfds: usize, _timeout_ms: i32) -> i32 {
+    return -1
+}

@@ -1,11 +1,18 @@
-// A Gin-style REST API on port 8080 built on `stdlib/gin.um`.
+// A Gin-style REST API on port 8080 built on `stdlib/gin.um` + `#[derive(Json)]`
+// + single-process non-blocking `poll()` multiplexing (`serve_poll_default`).
 //
 //     umay build examples/gin-api.um && ./dist/gin-api
 //     curl localhost:8080/health
 //     curl localhost:8080/api/v1/users/42
-//     curl -X POST -d '{"name":"umay"}' localhost:8080/api/v1/echo
+//     curl -X POST -H "Content-Type: application/json" -d '{"name":"umay","count":7}' localhost:8080/api/v1/items
 
-fn health(c: &mut GinContext) = c.json_ok("{{\"ok\":true,\"framework\":\"gin\"}}")
+# [derive(Json)]
+struct Item {
+    name: Bytes,
+    count: i64,
+}
+
+fn health(c: &mut GinContext) = c.json_ok(r#"{"ok":true,"framework":"gin","mode":"poll"}"#)
 
 fn get_user(c: &mut GinContext) {
     let id = c.param("id")
@@ -13,30 +20,41 @@ fn get_user(c: &mut GinContext) {
     c.json(200, j.bytes())
 }
 
-fn echo(c: &mut GinContext) = c.json(201, c.body())
+fn create_item(c: &mut GinContext) {
+    let body = c.body()
+    let Option::Some(item) = Item::from_json(&body) else {
+        return c.json_error(400, "invalid item json")
+    }
+    c.json(201, item.to_json())
+}
 
 fn auth_guard(c: &mut GinContext) {
     if c.path_is("/api/v1/private") {
-        if c.header("authorization").is_none() {
-            c.abort_with_json(401, "missing authorization header")
+        let Option::Some(tok) = c.bearer_token() else {
+            return c.abort_with_json(401, "missing bearer token")
+        }
+        if tok.is_empty() {
+            c.abort_with_json(401, "empty bearer token")
         }
     }
 }
 
-fn private_ping(c: &mut GinContext) = c.json_ok("{{\"authorized\":true}}")
+fn private_ping(c: &mut GinContext) = c.json_ok(r#"{"authorized":true}"#)
 
 fn main() -> i32 {
     let mut app = GinApp::new()
     app.use_mw(gin_mw_cors)
     app.use_mw(gin_mw_security_headers)
     app.use_mw(gin_mw_no_cache)
+    app.use_mw(gin_mw_request_id)
+    app.use_mw(gin_mw_body_limit_64k)
     app.use_mw(auth_guard)
     app.get("/health", health)
     app.group_route("/api/v1", "GET", "/users/:id", get_user)
-    app.group_route("/api/v1", "POST", "/echo", echo)
+    app.group_route("/api/v1", "POST", "/items", create_item)
     app.group_route("/api/v1", "GET", "/private", private_ping)
-    println("gin-api listening on 8080")
-    let rc = app.serve(8080u16)
+    println("gin-api (poll event loop) listening on 8080")
+    let rc = app.serve_poll_default(8080u16)
     app.release()
     return rc
 }

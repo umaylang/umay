@@ -58,3 +58,41 @@ Newline-aware continuation supports multi-line pipelines without semicolons or b
 ## 4. `match` scrutinee disambiguation
 
 `match` now parses its scrutinee with `parse_condition()` (`no_struct_literal = true`), matching `if` and `while`. This prevents `match x { ... }` from misparsing `{ ... }` as a struct literal.
+
+## 5. Raw non-interpolated strings (`r"..."` / `r#"..."#`)
+
+Skip all escape sequences and `{...}` interpolation — ideal for JSON, regexes, and SQL written by humans or AI models:
+
+```umay
+let body = r#"{"ok":true,"name":"umay"}"#
+let re = r"\d+\.\d+"
+```
+
+## 6. `let ... else` early returns
+
+Desugars directly into `match` with wildcard fallback, eliminating nested `match` pyramids:
+
+```umay
+let Option::Some(item) = Item::from_json(&body) else {
+    return c.json_error(400, "invalid item json")
+}
+```
+
+## 7. `#[derive(Json)]` compile-time serialization
+
+Synthesizes `to_json(&self) -> Bytes`, `from_json_object(body: &Bytes) -> Option<T>`, and `from_json(doc: &Bytes) -> Option<T>` for structs containing `Bytes`, `bool`, integer primitives, and nested `#[derive(Json)]` structs:
+
+```umay
+#[derive(Json)]
+struct Item {
+    name: Bytes,
+    count: i64,
+}
+```
+
+## 8. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
+
+- `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.
+- Built-in middleware: `gin_mw_cors`, `gin_mw_security_headers`, `gin_mw_no_cache`, `gin_mw_request_id`, `gin_mw_body_limit_64k`.
+- `stdlib/ws.um`: pure UMAY RFC 6455 SHA-1 + Base64 handshake (`ws_accept_key`, `ws_upgrade_response`) and masked/unmasked frame encode/decode (`ws_decode_frame`, `ws_encode_text`).
+

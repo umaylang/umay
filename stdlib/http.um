@@ -398,14 +398,13 @@ fn wants_keep_alive(req: &Request) -> bool {
 // True when a comma-separated header value contains `token`, ignoring case and
 // surrounding spaces. `Connection: keep-alive, Upgrade` names two.
 fn has_token(value: Bytes, token: &str) -> bool {
-    let want = Bytes::from_str(token)
     let mut rest = value
     while rest.len > 0 {
         let end = match rest.find_byte(',' as u8, 0) {
             Option::Some(i) => i,
             Option::None => rest.len,
         }
-        if trim(rest.prefix(end)).equals(&want) {
+        if name_equals(trim(rest.prefix(end)), token) {
             return true
         }
         rest = rest.from(end + 1)

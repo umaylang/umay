@@ -71,3 +71,52 @@ fn main() -> i32 {
 "#;
     check_clean("chunked.um", src);
 }
+
+#[test]
+fn websocket_rfc6455_helpers_check_cleanly() {
+    let src = r#"
+fn main() -> i32 {
+    let key = Bytes::from_str("dGhlIHNhbXBsZSBub25jZQ==")
+    let accept = ws_accept_key(key)
+    if !accept.equals_str("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+        return 1
+    }
+    let raw = Bytes::from_str("GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
+    let req = parse_request(raw)
+    let Option::Some(res) = ws_upgrade_response(&req) else {
+        return 2
+    }
+    if res.status() != 101 {
+        return 3
+    }
+    let encoded = ws_encode_text("ping")
+    let Option::Some(frame) = ws_decode_frame(encoded) else {
+        return 4
+    }
+    if frame.opcode != WS_OP_TEXT || !frame.payload.equals_str("ping") {
+        return 5
+    }
+    return 0
+}
+"#;
+    check_clean("websocket.um", src);
+}
+
+#[test]
+fn gin_poll_and_middlewares_check_cleanly() {
+    let src = r##"
+fn ok(c: &mut GinContext) = c.json_ok(r#"{"ok":true}"#)
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.use_mw(gin_mw_request_id)
+    app.use_mw(gin_mw_body_limit_64k)
+    app.get("/health", ok)
+    let _ = app.handle_raw(Bytes::from_str("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+    let rc = app.serve_poll(0u16, 16usize)
+    app.release()
+    return rc
+}
+"##;
+    check_clean("gin_poll.um", src);
+}
