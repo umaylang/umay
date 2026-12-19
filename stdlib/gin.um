@@ -8,15 +8,225 @@
 // - Built-in middleware: `gin_mw_cors`, `gin_mw_security_headers`,
 //   `gin_mw_no_cache`.
 
+struct GinKvEntry {
+    key: Bytes,
+    val: Bytes,
+}
+
+struct GinMw {
+    prefix: Bytes,
+    func: *const u8,
+}
+
 struct GinContext {
     req: Request,
     res: Response,
     aborted: bool,
+    next_called: bool,
+    app_ptr: *const u8,
+    mw_index: usize,
+    matched_handler: *const u8,
+    full_pattern: Bytes,
+    kv_ptr: *mut u8,
+    kv_len: usize,
+    kv_cap: usize,
 }
 
 impl GinContext {
-    fn new(req: Request) -> GinContext =
-        GinContext { req, res: Response::new(200), aborted: false }
+    fn new(req: Request) -> GinContext = GinContext {
+        req,
+        res: Response::new(200),
+        aborted: false,
+        next_called: false,
+        app_ptr: unsafe { 0 as *const u8 },
+        mw_index: 0usize,
+        matched_handler: unsafe { 0 as *const u8 },
+        full_pattern: Bytes::from_str(""),
+        kv_ptr: unsafe { 0 as *mut u8 },
+        kv_len: 0usize,
+        kv_cap: 0usize,
+    }
+
+    fn free_kv(&mut self) {
+        if self.kv_cap > 0usize && unsafe { self.kv_ptr as usize } != 0usize {
+            dealloc(self.kv_ptr)
+            self.kv_ptr = unsafe { 0 as *mut u8 }
+            self.kv_len = 0usize
+            self.kv_cap = 0usize
+        }
+    }
+
+    fn set_str(&mut self, key: &str, val: Bytes) {
+        let kb = Bytes::from_str(key)
+        let elem = sizeof(GinKvEntry)
+        let mut i: usize = 0usize
+        while i < self.kv_len {
+            let entry = unsafe { *((self.kv_ptr as usize + i * elem) as *const GinKvEntry) }
+            if entry.key.equals(&kb) {
+                unsafe {
+                    let wptr = (self.kv_ptr as usize + i * elem) as *mut GinKvEntry
+                    *wptr = GinKvEntry { key: kb, val }
+                }
+                return
+            }
+            i = i + 1usize
+        }
+        if self.kv_len >= self.kv_cap {
+            let new_cap = if self.kv_cap == 0usize { 8usize } else { self.kv_cap * 2usize }
+            let fresh = alloc(new_cap * elem)
+            if self.kv_len > 0usize {
+                unsafe { copy_bytes(self.kv_ptr, fresh, self.kv_len * elem) }
+                dealloc(self.kv_ptr)
+            }
+            self.kv_ptr = fresh
+            self.kv_cap = new_cap
+        }
+        unsafe {
+            let wptr = (self.kv_ptr as usize + self.kv_len * elem) as *mut GinKvEntry
+            *wptr = GinKvEntry { key: kb, val }
+        }
+        self.kv_len = self.kv_len + 1usize
+    }
+
+    fn set_str_lit(&mut self, key, val: &str) = self.set_str(key, Bytes::from_str(val))
+
+    fn get_str(&self, key: &str) -> Option<Bytes> {
+        let kb = Bytes::from_str(key)
+        let elem = sizeof(GinKvEntry)
+        let mut i: usize = 0usize
+        while i < self.kv_len {
+            let entry = unsafe { *((self.kv_ptr as usize + i * elem) as *const GinKvEntry) }
+            if entry.key.equals(&kb) {
+                return Option::Some(entry.val)
+            }
+            i = i + 1usize
+        }
+        return Option::None
+    }
+
+    fn has_key(&self, key: &str) -> bool = self.get_str(key).is_some()
+
+    fn set_i64(&mut self, key: &str, value: i64) {
+        let buf = alloc(24usize)
+        let mut off: usize = 0usize
+        let mut mag = value
+        if value < 0i64 {
+            unsafe { write_byte(buf, '-' as u8) }
+            off = 1usize
+            mag = -value
+        }
+        let n = put_decimal(buf, off, mag as usize)
+        self.set_str(key, Bytes::view(buf as *const u8, n))
+    }
+
+    fn get_i64(&self, key: &str) -> Option<i64> {
+        let Option::Some(raw) = self.get_str(key) else {
+            return Option::None
+        }
+        if raw.len == 0usize {
+            return Option::None
+        }
+        if raw.get(0usize) == '-' as u8 {
+            let n = parse_decimal(raw.from(1usize))
+            if n < 0i64 {
+                return Option::None
+            }
+            return Option::Some(-n)
+        }
+        let n = parse_decimal(raw)
+        if n < 0i64 {
+            return Option::None
+        }
+        return Option::Some(n)
+    }
+
+    fn full_path(&self) -> Bytes = self.full_pattern
+
+    fn header_or(&self, name, fallback: &str) -> Bytes =
+        self.req.header(name).unwrap_or(Bytes::from_str(fallback))
+
+    fn cookie(&self, name: &str) -> Option<Bytes> = self.req.cookie(name)
+
+    fn set_cookie(&mut self, name: &str, value: Bytes, max_age: i64) {
+        let line = cookie_header(name, &value, max_age)
+        self.res = self.res.with_header("Set-Cookie", line)
+    }
+
+    fn client_ip(&self) -> Bytes {
+        match self.req.header("x-forwarded-for") {
+            Option::Some(v) => {
+                let end = match v.find_byte(',' as u8, 0usize) {
+                    Option::Some(idx) => idx,
+                    Option::None => v.len,
+                }
+                return trim(v.prefix(end))
+            }
+            Option::None => {}
+        }
+        return self.req.header("x-real-ip").unwrap_or(Bytes::from_str("127.0.0.1"))
+    }
+
+    fn accepts_json(&self) -> bool {
+        let Option::Some(accept) = self.req.header("accept") else {
+            return false
+        }
+        return accept.find_slice(Bytes::from_str("application/json"), 0usize).is_some()
+    }
+
+    fn data(&mut self, status: i32, content_type: &str, body: Bytes) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str(content_type),
+            headers: self.res.headers,
+            body,
+        }
+    }
+
+    fn no_content(&mut self, status: i32) {
+        self.res = Response {
+            status,
+            content_type: Bytes::from_str(""),
+            headers: self.res.headers,
+            body: Bytes::from_str(""),
+        }
+    }
+
+    // Executes the next matching middleware in the chain or the matched route
+    // handler, returning afterwards so onion middlewares can measure latency,
+    // log final status codes, or attach post-handler headers.
+    fn next(&mut self) {
+        self.next_called = true
+        if self.aborted || unsafe { self.app_ptr as usize } == 0usize {
+            return
+        }
+        let app = unsafe { *(self.app_ptr as *const GinApp) }
+        let mw_elem = sizeof(GinMw)
+        let path = self.req.path()
+        while self.mw_index < app.mw_len {
+            let entry = unsafe { *((app.middlewares as usize + self.mw_index * mw_elem) as *const GinMw) }
+            self.mw_index = self.mw_index + 1usize
+            if entry.prefix.len == 0usize || path.starts_with(entry.prefix) {
+                let prev_called = self.next_called
+                self.next_called = false
+                let mw = unsafe { entry.func as *const fn(&mut GinContext) }
+                unsafe { (*mw)(self) }
+                if self.aborted {
+                    self.next_called = prev_called
+                    return
+                }
+                if self.next_called {
+                    self.next_called = prev_called
+                    return
+                }
+                self.next_called = prev_called
+            }
+        }
+        if unsafe { self.matched_handler as usize } != 0usize {
+            let h = unsafe { self.matched_handler as *const fn(&mut GinContext) }
+            self.matched_handler = unsafe { 0 as *const u8 }
+            unsafe { (*h)(self) }
+        }
+    }
 
     fn method(&self) -> Bytes = self.req.method()
 
@@ -256,6 +466,55 @@ fn gin_mw_body_limit_64k(c: &mut GinContext) {
     }
 }
 
+// Built-in onion middleware: logs structured JSON access line to stderr after
+// downstream middlewares and route handler finish.
+fn gin_mw_logger(c: &mut GinContext) {
+    let start = monotonic_ms()
+    c.next()
+    let mut elapsed = monotonic_ms() - start
+    if elapsed < 0i64 {
+        elapsed = 0i64
+    }
+    let j = JsonOut::new()
+        .begin_object()
+        .key("method")
+        .string(c.method())
+        .key("path")
+        .string(c.path())
+        .key("pattern")
+        .string(c.full_path())
+        .key("status")
+        .int(c.res.status as i64)
+        .key("ms")
+        .int(elapsed)
+        .end_object()
+    let b = j.bytes()
+    eprintln(unsafe { b.data as &str })
+    j.free()
+}
+
+// Scores a route pattern so exact static routes beat `:param` routes and
+// `:param` routes beat `*` catch-all routes regardless of registration order.
+fn gin_route_score(pattern: &Bytes) -> i32 {
+    let mut score: i32 = 1000
+    let mut p: usize = 0usize
+    while p < pattern.len {
+        let end = segment_end(pattern, p)
+        let seg = pattern.range(p, end)
+        if seg.equals_str("*") {
+            score = score - 500
+            break
+        } else if seg.len > 0usize && seg.get(0usize) == ':' as u8 {
+            score = score - 10
+        }
+        if end >= pattern.len {
+            break
+        }
+        p = end + 1usize
+    }
+    return score
+}
+
 // Per-connection state for the single-process `poll()` event loop.
 struct GinPollConn {
     fd: isize,
@@ -386,6 +645,8 @@ struct GinApp {
     middlewares: *mut u8,
     mw_len: usize,
     mw_cap: usize,
+    no_route_handler: *const u8,
+    no_method_handler: *const u8,
 }
 
 impl GinApp {
@@ -396,11 +657,21 @@ impl GinApp {
         middlewares: unsafe { 0 as *mut u8 },
         mw_len: 0usize,
         mw_cap: 0usize,
+        no_route_handler: unsafe { 0 as *const u8 },
+        no_method_handler: unsafe { 0 as *const u8 },
     }
 
     fn route_count(&self) -> usize = self.route_len
 
     fn mw_count(&self) -> usize = self.mw_len
+
+    fn no_route(&mut self, handler: fn(&mut GinContext)) {
+        self.no_route_handler = unsafe { handler as *const u8 }
+    }
+
+    fn no_method(&mut self, handler: fn(&mut GinContext)) {
+        self.no_method_handler = unsafe { handler as *const u8 }
+    }
 
     fn release(self) {
         if self.route_cap > 0usize {
@@ -411,12 +682,12 @@ impl GinApp {
         }
     }
 
-    fn use_mw(&mut self, mw: fn(&mut GinContext)) {
+    fn use_mw_prefix(&mut self, prefix: &str, mw: fn(&mut GinContext)) {
         let mut ptr = self.middlewares
         let mut cap = self.mw_cap
+        let elem = sizeof(GinMw)
         if self.mw_len >= cap {
             let new_cap = if cap == 0usize { 8usize } else { cap * 2usize }
-            let elem = sizeof(*const u8)
             let fresh = alloc(new_cap * elem)
             if self.mw_len > 0usize {
                 unsafe { copy_bytes(ptr, fresh, self.mw_len * elem) }
@@ -425,15 +696,20 @@ impl GinApp {
             ptr = fresh
             cap = new_cap
         }
-        let elem = sizeof(*const u8)
+        let entry = GinMw {
+            prefix: Bytes::from_str(prefix),
+            func: unsafe { mw as *const u8 },
+        }
         unsafe {
-            let slot = (ptr as usize + self.mw_len * elem) as *mut *const u8
-            *slot = mw as *const u8
+            let slot = (ptr as usize + self.mw_len * elem) as *mut GinMw
+            *slot = entry
         }
         self.middlewares = ptr
         self.mw_len = self.mw_len + 1usize
         self.mw_cap = cap
     }
+
+    fn use_mw(&mut self, mw: fn(&mut GinContext)) = self.use_mw_prefix("", mw)
 
     fn handle_bytes(&mut self, method: &str, pattern: Bytes, handler: fn(&mut GinContext)) {
         let mut ptr = self.routes
@@ -493,21 +769,16 @@ impl GinApp {
 
     fn dispatch(&self, req: Request) -> Response {
         let mut ctx = GinContext::new(req)
-        let mw_elem = sizeof(*const u8)
-        let mut m: usize = 0usize
-        while m < self.mw_len {
-            let slot = unsafe { *((self.middlewares as usize + m * mw_elem) as *const *const u8) }
-            let mw = unsafe { slot as *const fn(&mut GinContext) }
-            unsafe { (*mw)(&mut ctx) }
-            if ctx.aborted {
-                return ctx.res
-            }
-            m = m + 1usize
-        }
+        ctx.app_ptr = unsafe { self as *const GinApp as *const u8 }
         let path = ctx.req.path()
         let method = ctx.req.method()
+        let is_head = method.equals_str("HEAD")
         let star = Bytes::from_str("*")
+        let get_bytes = Bytes::from_str("GET")
         let mut path_seen = false
+        let mut best_score: i32 = -100000
+        let mut best_handler: *const u8 = unsafe { 0 as *const u8 }
+        let mut best_pattern = Bytes::from_str("")
         let route_elem = sizeof(GinRoute)
         let mut i: usize = 0usize
         while i < self.route_len {
@@ -515,20 +786,53 @@ impl GinApp {
             let none = r.pattern.prefix(0usize)
             if match_path(&r.pattern, &path, &none).is_some() {
                 path_seen = true
-                if r.method.equals(&star) || r.method.equals(&method) {
-                    ctx.req.pattern = r.pattern
-                    let handler = unsafe { r.handler as *const fn(&mut GinContext) }
-                    unsafe { (*handler)(&mut ctx) }
-                    return ctx.res
+                let method_ok = r.method.equals(&star) || r.method.equals(&method) || (is_head && r.method.equals(&get_bytes))
+                if method_ok {
+                    let score = gin_route_score(&r.pattern)
+                    if score > best_score {
+                        best_score = score
+                        best_handler = r.handler
+                        best_pattern = r.pattern
+                    }
                 }
             }
             i = i + 1usize
         }
-        if path_seen {
-            ctx.json_error(405, "method not allowed")
+
+        if unsafe { best_handler as usize } != 0usize {
+            let p_data = best_pattern.data
+            let p_len = best_pattern.len
+            ctx.req.pattern = Bytes::view(p_data, p_len)
+            ctx.full_pattern = Bytes::view(p_data, p_len)
+            ctx.matched_handler = best_handler
+        } else if path_seen {
+            if unsafe { self.no_method_handler as usize } != 0usize {
+                ctx.matched_handler = self.no_method_handler
+            } else {
+                ctx.json_error(405, "method not allowed")
+                ctx.free_kv()
+                return ctx.res
+            }
         } else {
-            ctx.json_error(404, "not found")
+            if unsafe { self.no_route_handler as usize } != 0usize {
+                ctx.matched_handler = self.no_route_handler
+            } else {
+                ctx.json_error(404, "not found")
+                ctx.free_kv()
+                return ctx.res
+            }
         }
+
+        ctx.next()
+        if is_head {
+            ctx.res = Response {
+                status: ctx.res.status,
+                content_type: ctx.res.content_type,
+                headers: ctx.res.headers,
+                body: Bytes::from_str(""),
+            }
+        }
+        ctx.free_kv()
         return ctx.res
     }
 

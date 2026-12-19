@@ -563,6 +563,45 @@ fn decode_chunked_body(raw: Bytes) -> Option<Bytes> {
     return Option::None
 }
 
+// Encodes `data` as an HTTP/1.1 `Transfer-Encoding: chunked` body using
+// chunks of at most `chunk_size` bytes.
+fn encode_chunked_body(data: Bytes, chunk_size: usize) -> Bytes {
+    let step = if chunk_size == 0usize { 1024usize } else { chunk_size }
+    let hex_chars = "0123456789abcdef" as *const u8
+    // Worst-case overhead: 16 hex digits + "\r\n" + "\r\n" per chunk + "0\r\n\r\n".
+    let chunks = if data.len == 0usize { 0usize } else {(data.len + step - 1usize) / step }
+    let out = alloc(data.len + chunks * 24usize + 8usize)
+    let mut n: usize = 0usize
+    let mut off: usize = 0usize
+    while off < data.len {
+        let mut size = data.len - off
+        if size > step {
+            size = step
+        }
+        let mut tmp = size
+        let mut digits: [u8; 16] = [0u8; 16]
+        let mut dlen: usize = 0usize
+        while tmp > 0usize {
+            digits[dlen] = unsafe { read_byte((hex_chars as usize + (tmp % 16usize)) as *const u8) }
+            tmp = tmp / 16usize
+            dlen = dlen + 1usize
+        }
+        let mut k = dlen
+        while k > 0usize {
+            k = k - 1usize
+            unsafe { write_byte((out as usize + n) as *mut u8, digits[k]) }
+            n = n + 1usize
+        }
+        n = put_text(out, n, Bytes::from_str("\r\n"))
+        unsafe { copy_bytes((data.data as usize + off) as *mut u8, (out as usize + n) as *mut u8, size) }
+        n = n + size
+        n = put_text(out, n, Bytes::from_str("\r\n"))
+        off = off + size
+    }
+    n = put_text(out, n, Bytes::from_str("0\r\n\r\n"))
+    return Bytes::view(out as *const u8, n)
+}
+
 // The reason phrase that goes with a status code.
 fn reason(status: i32) -> &str {
     if status == 200 { return "OK" }

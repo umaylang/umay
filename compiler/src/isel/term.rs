@@ -31,15 +31,22 @@ impl<'a, 't> Isel<'a, 't> {
             Terminator::Goto(target) => out.push(Inst::Jmp(self.block_labels[target.0 as usize])),
             Terminator::SwitchInt { discr, targets, otherwise } => {
                 let value = self.operand_to_reg(discr)?;
+                let discr_w = match discr {
+                    Operand::Copy(p) | Operand::Move(p) => {
+                        let ty = self.place_ty(p);
+                        self.width(ty).unwrap_or(RegWidth::W64)
+                    }
+                    _ => RegWidth::W64,
+                };
                 for (case, target) in targets {
                     let label = self.block_labels[target.0 as usize];
                     let imm = self.vreg();
                     out.push(Inst::Move {
-                        kind: MoveKind::Move(RegWidth::W64),
+                        kind: MoveKind::Move(discr_w),
                         src: MOperand::Imm(*case as i64),
                         dst: MOperand::Reg(imm),
                     });
-                    out.push(Inst::Cmp { width: RegWidth::W64, lhs: MOperand::Reg(value), rhs: MOperand::Reg(imm) });
+                    out.push(Inst::Cmp { width: discr_w, lhs: MOperand::Reg(value), rhs: MOperand::Reg(imm) });
                     out.push(Inst::Jcc { cond: Cond::Eq, target: label });
                 }
                 out.push(Inst::Jmp(self.block_labels[otherwise.0 as usize]));

@@ -1206,11 +1206,73 @@ impl Parser {
 }
 
 /// A `derive` with only implemented traits is a real attribute, not a stub.
-/// `Copy` marks value-copy types; `Json` synthesizes `to_json` / `from_json`.
+/// `Copy` marks value-copy types; `Json` synthesizes `to_json`/`from_json`;
+/// `Default` synthesizes `default() -> Self`.
 fn recognized_derive(attr: &Attribute) -> bool {
     attr.name == "derive"
         && !attr.args.is_empty()
-        && attr.args.iter().all(|a| a == "Copy" || a == "Json")
+        && attr.args.iter().all(|a| a == "Copy" || a == "Json" || a == "Default")
+}
+
+/// Synthesizes `impl Name { fn default() -> Name { ... } }` for `#[derive(Default)]`.
+fn synthesize_derive_default(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(Default)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut fields_init = Vec::new();
+    for field in &s.fields {
+        let init_expr = match &field.ty {
+            TypeExpr::Path(path) if path.segments.len() == 1 && path.segments[0].args.is_empty() => {
+                match path.segments[0].name.as_str() {
+                    "Bytes" => "Bytes::from_str(\"\")".to_string(),
+                    "bool" => "false".to_string(),
+                    "i8" => "0i8".to_string(),
+                    "i16" => "0i16".to_string(),
+                    "i32" => "0i32".to_string(),
+                    "i64" => "0i64".to_string(),
+                    "i128" => "0i128".to_string(),
+                    "u8" => "0u8".to_string(),
+                    "u16" => "0u16".to_string(),
+                    "u32" => "0u32".to_string(),
+                    "u64" => "0u64".to_string(),
+                    "u128" => "0u128".to_string(),
+                    "usize" => "0usize".to_string(),
+                    "isize" => "0isize".to_string(),
+                    "f32" => "0.0f32".to_string(),
+                    "f64" => "0.0f64".to_string(),
+                    other => format!("{other}::default()"),
+                }
+            }
+            _ => {
+                p.diagnostics.push(
+                    Diagnostic::error(
+                        "E0115",
+                        format!("`#[derive(Default)]` cannot construct field `{}` of `{}`", field.name, s.name),
+                    )
+                    .at(field.ty.span()),
+                );
+                return None;
+            }
+        };
+        fields_init.push(format!("{}: {init_expr}", field.name));
+    }
+    let sname = &s.name;
+    let body = fields_init.join(", ");
+    let src = format!("impl {sname} {{\n    fn default() -> {sname} = {sname} {{ {body} }}\n}}\n");
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Returns the simple type name for a struct field used by `#[derive(Json)]`.
@@ -1354,10 +1416,18 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             let wants_json = attrs
                 .iter()
                 .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Json"));
+            let wants_default = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Default"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
             if wants_json {
                 if let Some(impl_item) = synthesize_derive_json(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
+            if wants_default {
+                if let Some(impl_item) = synthesize_derive_default(s, p) {
                     p.pending_items.push(impl_item);
                 }
             }

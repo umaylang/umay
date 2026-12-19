@@ -10,7 +10,7 @@ extern fn "SSL_CTX_free" umay_ssl_ctx_free(ctx: *mut u8)
 extern fn "SSL_CTX_use_certificate_file" umay_ssl_use_cert(ctx: *mut u8, path: *const u8, kind: i32) -> i32
 extern fn "SSL_CTX_use_PrivateKey_file" umay_ssl_use_key(ctx: *mut u8, path: *const u8, kind: i32) -> i32
 extern fn "SSL_new" umay_ssl_new(ctx: *mut u8) -> *mut u8
-extern fn "SSL_set_fd" umay_ssl_set_fd(ssl: *mut u8, fd: i32) -> i32
+extern fn "SSL_set_fd" umay_ssl_set_fd(ssl: *mut u8, fd: isize) -> i32
 extern fn "SSL_accept" umay_ssl_accept(ssl: *mut u8) -> i32
 extern fn "SSL_connect" umay_ssl_connect(ssl: *mut u8) -> i32
 extern fn "SSL_read" umay_ssl_read(ssl: *mut u8, buf: *mut u8, num: i32) -> i32
@@ -51,7 +51,7 @@ impl TlsServer {
         if unsafe { ssl as usize } == 0usize {
             return Option::None
         }
-        if umay_ssl_set_fd(ssl, sock.fd as i32) != 1 || umay_ssl_accept(ssl) != 1 {
+        if umay_ssl_set_fd(ssl, sock.fd) != 1 || umay_ssl_accept(ssl) != 1 {
             umay_ssl_free(ssl)
             return Option::None
         }
@@ -66,9 +66,9 @@ impl TlsServer {
 }
 
 impl TlsConn {
-    fn read(&self, buf: *mut u8, cap: usize) -> i32 = umay_ssl_read(self.ssl, buf, cap as i32)
+    fn read(&self, buf: *mut u8, cap: i32) -> i32 = umay_ssl_read(self.ssl, buf, cap)
 
-    fn write(&self, buf: *const u8, len: usize) -> i32 = umay_ssl_write(self.ssl, buf, len as i32)
+    fn write(&self, buf: *const u8, len: i32) -> i32 = umay_ssl_write(self.ssl, buf, len)
 
     fn close(self) {
         let _ = umay_ssl_shutdown(self.ssl)

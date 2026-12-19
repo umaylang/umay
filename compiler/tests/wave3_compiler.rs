@@ -75,6 +75,27 @@ fn main() -> i32 {
 }
 
 #[test]
+fn derive_default_and_json_combined_check_cleanly() {
+    let src = r#"
+#[derive(Json, Default)]
+struct Profile {
+    name: Bytes,
+    visits: i64,
+    active: bool,
+}
+
+fn main() -> i32 {
+    let mut p = Profile::default()
+    p.name = Bytes::from_str("umay")
+    p.visits = 3i64
+    let _ = p.to_json()
+    return 0
+}
+"#;
+    check_clean("derive_default.um", src);
+}
+
+#[test]
 fn derive_json_rejects_generic_struct_with_e0115() {
     let src = r#"
 #[derive(Json)]

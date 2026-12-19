@@ -144,6 +144,48 @@ fn main() -> i32 {
 }
 
 #[test]
+fn gin_full_example_checks_cleanly() {
+    let src = include_str!("../../examples/gin-full.um");
+    check_clean("examples/gin-full.um", src);
+}
+
+#[test]
+fn chunked_encode_and_extended_db_clients_check_cleanly() {
+    let src = r#"
+fn main() -> i32 {
+    let raw = Bytes::from_str("hello chunked")
+    let enc = encode_chunked_body(raw, 4usize)
+    let Option::Some(dec) = decode_chunked_body(enc) else {
+        return 1
+    }
+    if !dec.equals_str("hello chunked") {
+        return 2
+    }
+    let Option::Some(r) = RedisClient::connect("127.0.0.1", 6379u16) else {
+        return 3
+    }
+    let _ = r.set_ex("k", "v", 60i64)
+    let _ = r.exists("k")
+    let _ = r.hset("h", "f", "v")
+    let _ = r.hget("h", "f")
+    r.close()
+    let Option::Some(pg) = PgClient::connect_with_password("127.0.0.1", 5432u16, "u", "p", "db") else {
+        return 4
+    }
+    let Option::Some(row) = pg.query_first_row("SELECT 1") else {
+        pg.close()
+        return 5
+    }
+    let _ = pg_row_column_count(&row)
+    let _ = pg_row_column(&row, 0usize)
+    pg.close()
+    return 0
+}
+"#;
+    check_clean("phase3_extended.um", src);
+}
+
+#[test]
 fn redis_and_postgres_clients_check_cleanly() {
     let src = r#"
 fn main() -> i32 {

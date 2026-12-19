@@ -410,10 +410,27 @@ fn print_move(
             format!("movs{}{} {}, {}", from.suffix(), to.suffix(), op_str(src, from, target, foreign), op_str(dst, to, target, foreign))
         }
         // `movz{32}{64}` does not exist: a 32-bit register write clears the upper
-        // half on its own, so a 32-bit move is the zero-extending form.
-        MoveKind::ZeroExtend { from: RegWidth::W32, to: RegWidth::W64 } => {
-            format!("movl {}, {}", op_str(src, RegWidth::W32, target, foreign), op_str(dst, RegWidth::W32, target, foreign))
-        }
+        // half on its own, so `movl` is zero-extending *only* when `dst` is a
+        // register. When `dst` is a memory slot, writing `movl` alone leaves
+        // bytes 4..7 stale, breaking subsequent 64-bit compares (`cmpq`).
+        MoveKind::ZeroExtend { from: RegWidth::W32, to: RegWidth::W64 } => match (src, dst) {
+            (Operand::Reg(_), Operand::Mem(_)) => {
+                let s32 = op_str(src, RegWidth::W32, target, foreign);
+                let s64 = op_str(src, RegWidth::W64, target, foreign);
+                let d64 = op_str(dst, RegWidth::W64, target, foreign);
+                format!("movl {s32}, {s32}\n    movq {s64}, {d64}")
+            }
+            (Operand::Imm(v), Operand::Mem(_)) => {
+                let z = (*v as u32) as u64;
+                let d64 = op_str(dst, RegWidth::W64, target, foreign);
+                format!("movq ${z}, {d64}")
+            }
+            _ => format!(
+                "movl {}, {}",
+                op_str(src, RegWidth::W32, target, foreign),
+                op_str(dst, RegWidth::W32, target, foreign)
+            ),
+        },
         MoveKind::ZeroExtend { from, to } => {
             format!("movz{}{} {}, {}", from.suffix(), to.suffix(), op_str(src, from, target, foreign), op_str(dst, to, target, foreign))
         }

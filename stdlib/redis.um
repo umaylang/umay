@@ -172,4 +172,97 @@ impl RedisClient {
         }
         return redis_parse_i64(res.range(1usize, crlf))
     }
+
+    fn set_ex(&self, key, value: &str, ttl_secs: i64) -> bool {
+        let kb = Bytes::from_str(key)
+        let vb = Bytes::from_str(value)
+        let tbuf = alloc(24usize)
+        let tlen = put_decimal(tbuf, 0usize, (if ttl_secs < 0i64 { 0i64 } else { ttl_secs }) as usize)
+        let tb = Bytes::view(tbuf as *const u8, tlen)
+        let buf = alloc(96usize + kb.len + vb.len + tlen)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*5\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("SET"))
+        n = redis_append_bulk(buf, n, kb)
+        n = redis_append_bulk(buf, n, vb)
+        n = redis_append_bulk(buf, n, Bytes::from_str("EX"))
+        n = redis_append_bulk(buf, n, tb)
+        dealloc(tbuf)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return false
+        }
+        return res.starts_with_str("+OK")
+    }
+
+    fn exists(&self, key: &str) -> bool {
+        let kb = Bytes::from_str(key)
+        let buf = alloc(48usize + kb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*2\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("EXISTS"))
+        n = redis_append_bulk(buf, n, kb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return false
+        }
+        if res.len < 3usize || res.get(0usize) != ':' as u8 {
+            return false
+        }
+        let Option::Some(crlf) = res.end_of_line(1usize) else {
+            return false
+        }
+        return redis_parse_i64(res.range(1usize, crlf)).unwrap_or(0i64) > 0i64
+    }
+
+    fn hset(&self, hash, field, value: &str) -> bool {
+        let hb = Bytes::from_str(hash)
+        let fb = Bytes::from_str(field)
+        let vb = Bytes::from_str(value)
+        let buf = alloc(96usize + hb.len + fb.len + vb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*4\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("HSET"))
+        n = redis_append_bulk(buf, n, hb)
+        n = redis_append_bulk(buf, n, fb)
+        n = redis_append_bulk(buf, n, vb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return false
+        }
+        return res.len >= 3usize && res.get(0usize) == ':' as u8
+    }
+
+    fn hget(&self, hash, field: &str) -> Option<Bytes> {
+        let hb = Bytes::from_str(hash)
+        let fb = Bytes::from_str(field)
+        let buf = alloc(80usize + hb.len + fb.len)
+        let mut n = put_text(buf, 0usize, Bytes::from_str("*3\r\n"))
+        n = redis_append_bulk(buf, n, Bytes::from_str("HGET"))
+        n = redis_append_bulk(buf, n, hb)
+        n = redis_append_bulk(buf, n, fb)
+        let reply = self.send_and_read(buf as *const u8, n)
+        dealloc(buf)
+        let Option::Some(res) = reply else {
+            return Option::None
+        }
+        if res.len < 4usize || res.get(0usize) != '$' as u8 {
+            return Option::None
+        }
+        let Option::Some(crlf) = res.end_of_line(1usize) else {
+            return Option::None
+        }
+        let Option::Some(blen) = redis_parse_i64(res.range(1usize, crlf)) else {
+            return Option::None
+        }
+        if blen < 0i64 {
+            return Option::None
+        }
+        let start = crlf + 2usize
+        let end = start + (blen as usize)
+        if end > res.len {
+            return Option::None
+        }
+        return Option::Some(res.range(start, end))
+    }
 }

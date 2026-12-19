@@ -47,8 +47,56 @@ fn pg_read_exact(sock: &Socket, dst: *mut u8, count: usize) -> bool {
     return true
 }
 
+fn pg_read_be16(buf: *const u8, off: usize) -> u16 {
+    let b0 = unsafe { read_byte((buf as usize + off) as *const u8) } as u16
+    let b1 = unsafe { read_byte((buf as usize + off + 1usize) as *const u8) } as u16
+    return (b0 << 8u16) | b1
+}
+
+// Number of columns encoded in a PostgreSQL `DataRow` ('D') payload.
+fn pg_row_column_count(row: &Bytes) -> usize {
+    if row.len < 2usize {
+        return 0usize
+    }
+    return pg_read_be16(row.data, 0usize) as usize
+}
+
+// Extracts column `target` from a PostgreSQL `DataRow` ('D') payload.
+// Returns `Option::None` for SQL NULL (`-1`) or out-of-range index.
+fn pg_row_column(row: &Bytes, target: usize) -> Option<Bytes> {
+    let count = pg_row_column_count(row)
+    if target >= count {
+        return Option::None
+    }
+    let mut off: usize = 2usize
+    let mut i: usize = 0usize
+    while i < count {
+        if off + 4usize > row.len {
+            return Option::None
+        }
+        let raw_len = pg_read_be32(row.data, off) as i32
+        off = off + 4usize
+        if raw_len < 0 {
+            if i == target {
+                return Option::None
+            }
+        } else {
+            let clen = raw_len as usize
+            if off + clen > row.len {
+                return Option::None
+            }
+            if i == target {
+                return Option::Some(row.range(off, off + clen))
+            }
+            off = off + clen
+        }
+        i = i + 1usize
+    }
+    return Option::None
+}
+
 impl PgClient {
-    fn connect(ip: &str, port: u16, user, database: &str) -> Option<PgClient> {
+    fn connect_with_password(ip: &str, port: u16, user, password, database: &str) -> Option<PgClient> {
         let sock = tcp_connect(ip, port)
         if socket_is_closed(&sock) {
             return Option::None
@@ -73,7 +121,8 @@ impl PgClient {
             return Option::None
         }
 
-        // Wait for AuthenticationOk ('R', code 0) and ReadyForQuery ('Z').
+        // Wait for AuthenticationOk ('R', 0) or AuthenticationCleartextPassword ('R', 3)
+        // followed by ReadyForQuery ('Z').
         let hdr = alloc(5usize)
         let mut authed = false
         while true {
@@ -98,8 +147,31 @@ impl PgClient {
                 return Option::None
             }
             if kind == 'R' as u8 {
-                if body_len >= 4usize && pg_read_be32(body as *const u8, 0usize) == 0u32 {
+                if body_len < 4usize {
+                    dealloc(body)
+                    dealloc(hdr)
+                    socket_close(&sock)
+                    return Option::None
+                }
+                let code = pg_read_be32(body as *const u8, 0usize)
+                if code == 0u32 {
                     authed = true
+                } else if code == 3u32 {
+                    // Send PasswordMessage ('p') with cleartext password.
+                    let pb = Bytes::from_str(password)
+                    let ptotal = 5usize + pb.len + 1usize
+                    let pbuf = alloc(ptotal)
+                    unsafe { write_byte(pbuf, 'p' as u8) }
+                    pg_write_be32(pbuf, 1usize, (pb.len + 5usize) as u32)
+                    let _ = pg_put_cstr(pbuf, 5usize, pb)
+                    let psent = socket_write_all(&sock, pbuf as *const u8, ptotal)
+                    dealloc(pbuf)
+                    if !psent {
+                        dealloc(body)
+                        dealloc(hdr)
+                        socket_close(&sock)
+                        return Option::None
+                    }
                 } else {
                     dealloc(body)
                     dealloc(hdr)
@@ -124,6 +196,9 @@ impl PgClient {
         }
         return Option::Some(PgClient { sock })
     }
+
+    fn connect(ip: &str, port: u16, user, database: &str) -> Option<PgClient> =
+        PgClient::connect_with_password(ip, port, user, "", database)
 
     // Executes a simple SQL query (`'Q'`) and returns `true` if no `'E'` error arrived.
     fn exec(&self, sql: &str) -> bool {

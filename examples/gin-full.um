@@ -1,0 +1,80 @@
+// Full Gin-class REST API showcase written in UMAY.
+// Demonstrates:
+// - onion middleware (`c.next()`) + built-in structured JSON logger
+// - prefix-scoped auth middleware (`use_mw_prefix`) + per-request KV store
+// - route priority (static `/users/me` beats `/users/:id` regardless of order)
+// - custom `no_route` (404) & `no_method` (405) + automatic `HEAD` handling
+// - cookies, `c.full_path()`, `c.client_ip()`, `c.no_content()`
+// - `#[derive(Json)]`, `#[derive(Default)]`, `let ... else`, `r#"..."#`
+// - single-process Linux O(1) `epoll` event loop with panic recovery
+
+# [derive(Json, Default)]
+struct Profile {
+    name: Bytes,
+    role: Bytes,
+    visits: i64,
+}
+
+fn post_header_mw(c: &mut GinContext) {
+    c.next()
+    c.set_header_str("X-Powered-By", "umay-gin")
+}
+
+fn api_auth(c: &mut GinContext) {
+    let Option::Some(tok) = c.bearer_token() else {
+        return c.abort_with_json(401, "missing bearer token")
+    }
+    if tok.is_empty() {
+        return c.abort_with_json(401, "empty token")
+    }
+    c.set_str("user", tok)
+    c.set_i64("uid", 42i64)
+}
+
+fn health(c: &mut GinContext) = c.json_ok(r#"{"ok":true}"#)
+
+fn get_user_by_id(c: &mut GinContext) {
+    let id = c.param("id")
+    let j = JsonOut::new()
+        .begin_object()
+        .key("id")
+        .string(id)
+        .key("pattern")
+        .string(c.full_path())
+        .end_object()
+    c.json(200, j.bytes())
+}
+
+fn get_me(c: &mut GinContext) {
+    let mut p = Profile::default()
+    p.name = c.get_str("user").unwrap_or(Bytes::from_str("anon"))
+    p.role = Bytes::from_str("member")
+    p.visits = c.get_i64("uid").unwrap_or(0i64)
+    c.set_cookie("seen", Bytes::from_str("1"), 3600i64)
+    c.json(200, p.to_json())
+}
+
+fn custom_404(c: &mut GinContext) = c.json_error(404, "custom route not found")
+
+fn custom_405(c: &mut GinContext) = c.json_error(405, "custom method not allowed")
+
+fn boom(_c: &mut GinContext) = panic("boom" as *const u8)
+
+fn main() -> i32 {
+    let mut app = GinApp::new()
+    app.use_mw(gin_mw_logger)
+    app.use_mw(post_header_mw)
+    app.use_mw(gin_mw_cors)
+    app.use_mw(gin_mw_request_id)
+    app.use_mw_prefix("/api/v1", api_auth)
+    app.get("/health", health)
+    app.get("/boom", boom)
+    // Register `:id` BEFORE static `/me` to verify route priority.
+    app.group_route("/api/v1", "GET", "/users/:id", get_user_by_id)
+    app.group_route("/api/v1", "GET", "/users/me", get_me)
+    app.no_route(custom_404)
+    app.no_method(custom_405)
+    let rc = app.serve_epoll_default(8080u16)
+    app.release()
+    return rc
+}
