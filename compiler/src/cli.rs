@@ -58,6 +58,7 @@ pub fn run(args: Vec<String>) -> ExitCode {
         }
         "build" => cmd_build(&rest, false),
         "run" => cmd_build(&rest, true),
+        "test" => cmd_test(&rest),
         "asm" => cmd_asm(&rest),
         "fmt" => cmd_fmt(&rest),
         "lint" => cmd_lint(&rest),
@@ -87,6 +88,7 @@ COMMANDS:
                        (--emit-stdout writes the module to stdout instead)
     build <file>       Compile to an executable in dist/
     run <file>         Compile and run it, reporting its exit status
+    test <file>        Discover and run `#[test]` functions in a file
     asm <file>         Print the generated assembly
     ast <file>         Print the parsed syntax tree
     expand <file>      Print macro-expanded source (--format json for spans)
@@ -1067,6 +1069,67 @@ fn entry_from_manifest() -> Result<String, u8> {
             Err(exit::COMPILE_ERROR)
         }
     }
+}
+
+fn cmd_test(args: &[String]) -> u8 {
+    let Some(file) = args.first() else {
+        eprintln!("umay: `test` takes a source file path");
+        return exit::USAGE;
+    };
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("umay: cannot read `{file}`: {e}");
+            return exit::IO_ERROR;
+        }
+    };
+    let (parsed, _map) = umayc::parse_source(file, &text);
+    let mut tests = Vec::new();
+    let mut has_main = false;
+    for item in &parsed.program.items {
+        if let umayc::ast::Item::Fn(f) = item {
+            if f.name == "main" {
+                has_main = true;
+            }
+            let is_test = f.attrs.iter().any(|a| a.name == "test" && a.args.is_empty());
+            if is_test {
+                if !f.params.is_empty() {
+                    eprintln!("umay: test function `{}` must take no parameters", f.name);
+                    return exit::USAGE;
+                }
+                tests.push(f.name.clone());
+            }
+        }
+    }
+    if tests.is_empty() {
+        println!("running 0 tests\ntest result: ok. 0 passed; 0 failed");
+        return exit::OK;
+    }
+    if has_main {
+        eprintln!("umay: `umay test` file `{file}` must not also define `fn main()`");
+        return exit::USAGE;
+    }
+    let mut harness = String::with_capacity(text.len() + tests.len() * 64 + 128);
+    harness.push_str(&text);
+    harness.push_str("\nfn main() -> i32 {\n");
+    harness.push_str(&format!("    println(\"running {} tests\")\n", tests.len()));
+    for name in &tests {
+        harness.push_str(&format!("    {name}()\n"));
+        harness.push_str(&format!("    println(\"test {name} ... ok\")\n"));
+    }
+    harness.push_str(&format!(
+        "    println(\"test result: ok. {} passed; 0 failed\")\n    return 0\n}}\n",
+        tests.len()
+    ));
+    let harness_path = std::env::temp_dir().join(format!("umay_test_harness_{}.um", std::process::id()));
+    if let Err(e) = std::fs::write(&harness_path, harness) {
+        eprintln!("umay: cannot write test harness: {e}");
+        return exit::IO_ERROR;
+    }
+    let harness_str = harness_path.to_string_lossy().into_owned();
+    let code = cmd_build(&[harness_str], true);
+    let _ = std::fs::remove_file(&harness_path);
+    code
 }
 
 fn cmd_build(args: &[String], run: bool) -> u8 {

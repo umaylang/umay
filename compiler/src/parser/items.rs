@@ -559,6 +559,12 @@ impl Parser {
         };
         if let Some(b) = body.take() {
             if !requires.is_empty() || !ensures.is_empty() {
+                for r in &requires {
+                    warn_if_const_false_contract(self, r, "requires", &name);
+                }
+                for e in &ensures {
+                    warn_if_const_false_contract(self, e, "ensures", &name);
+                }
                 body = Some(wrap_body_with_contracts(&name, b, requires, ensures, ret.is_some()));
             } else {
                 body = Some(b);
@@ -1233,9 +1239,63 @@ impl Parser {
 /// `Copy` marks value-copy types; `Json` synthesizes `to_json`/`from_json`;
 /// `Default` synthesizes `default() -> Self`.
 fn recognized_derive(attr: &Attribute) -> bool {
-    attr.name == "derive"
-        && !attr.args.is_empty()
-        && attr.args.iter().all(|a| a == "Copy" || a == "Json" || a == "Default" || a == "PartialEq")
+    (attr.name == "test" && attr.args.is_empty())
+        || (attr.name == "derive"
+            && !attr.args.is_empty()
+            && attr
+                .args
+                .iter()
+                .all(|a| a == "Copy" || a == "Json" || a == "Default" || a == "PartialEq" || a == "Clone"))
+}
+
+/// Synthesizes `impl Name { pub fn clone(&self) -> Name { ... } }` for `#[derive(Clone)]`.
+fn synthesize_derive_clone(s: &StructDecl, p: &mut Parser) -> Option<Item> {
+    if !s.generics.is_empty() {
+        p.diagnostics.push(
+            Diagnostic::error("E0115", format!("`#[derive(Clone)]` does not support generic struct `{}` yet", s.name))
+                .at(s.span),
+        );
+        return None;
+    }
+    let mut fields_init = Vec::new();
+    for field in &s.fields {
+        let fname = &field.name;
+        let val = match &field.ty {
+            TypeExpr::Path(path) if path.segments.len() == 1 && path.segments[0].args.is_empty() => {
+                match path.segments[0].name.as_str() {
+                    "Bytes" | "bool" | "char" | "i8" | "i16" | "i32" | "i64" | "i128"
+                    | "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "isize" | "f32" | "f64" => {
+                        format!("self.{fname}")
+                    }
+                    _ => format!("self.{fname}.clone()"),
+                }
+            }
+            _ => {
+                p.diagnostics.push(
+                    Diagnostic::error(
+                        "E0115",
+                        format!("`#[derive(Clone)]` cannot clone field `{fname}` of `{}`", s.name),
+                    )
+                    .at(field.ty.span()),
+                );
+                return None;
+            }
+        };
+        fields_init.push(format!("{fname}: {val}"));
+    }
+    let sname = &s.name;
+    let body = fields_init.join(", ");
+    let src = format!("impl {sname} {{\n    pub fn clone(&self) -> {sname} = {sname} {{ {body} }}\n}}\n");
+    let (tokens, lex_errs) = crate::lexer::tokenize(&src, s.span.file);
+    if !lex_errs.is_empty() {
+        return None;
+    }
+    let mut sub = Parser::new(tokens, s.span.file);
+    let item = sub.parse_item()?;
+    if !sub.diagnostics.is_empty() {
+        return None;
+    }
+    Some(item)
 }
 
 /// Synthesizes `impl Name { fn eq(&self, other: &Name) -> bool { ... } }` for `#[derive(PartialEq)]`.
@@ -1497,6 +1557,9 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             let wants_eq = attrs
                 .iter()
                 .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "PartialEq"));
+            let wants_clone = attrs
+                .iter()
+                .any(|a| a.name == "derive" && a.args.iter().any(|x| x == "Clone"));
             s.attrs = attrs;
             s.is_pub = pub_keyword;
             if wants_json {
@@ -1514,6 +1577,11 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
                     p.pending_items.push(impl_item);
                 }
             }
+            if wants_clone {
+                if let Some(impl_item) = synthesize_derive_clone(s, p) {
+                    p.pending_items.push(impl_item);
+                }
+            }
         }
         Item::Enum(e) => {
             e.attrs = attrs;
@@ -1524,6 +1592,36 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
             c.is_pub = pub_keyword;
         }
         _ => {}
+    }
+}
+
+/// Returns true if `expr` is trivially constant `false` (`false`, `!true`, or nested block).
+fn is_const_false_expr(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::BoolLit(false) => true,
+        ExprKind::Unary { op: UnaryOp::Not, operand } => {
+            matches!(&operand.kind, ExprKind::BoolLit(true))
+        }
+        ExprKind::Block(b) if b.stmts.is_empty() => {
+            b.tail.as_deref().is_some_and(is_const_false_expr)
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn warn_if_const_false_contract(p: &mut Parser, block: &Block, kind: &str, fn_name: &str) {
+    let is_false = block.stmts.is_empty() && block.tail.as_deref().is_some_and(is_const_false_expr);
+    if is_false {
+        let msg = if fn_name.is_empty() {
+            format!("`{kind}` contract condition is statically `false`")
+        } else {
+            format!("`{kind}` contract condition in `{fn_name}` is statically `false`")
+        };
+        p.diagnostics.push(
+            Diagnostic::warning("W0104", msg)
+                .at(block.span)
+                .with_cause("this contract will always panic when reached at runtime"),
+        );
     }
 }
 

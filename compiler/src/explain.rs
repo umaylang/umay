@@ -699,6 +699,13 @@ pub static EXPLAIN: &[ExplainEntry] = &[
          one, so the result is dropped. End the block with `;` if discarding is intended.",
         Some("if ready { do_work() }   // result discarded"),
     ),
+    e(
+        "W0104",
+        "contract condition is statically `false`",
+        "A `requires`, `ensures`, or `invariant` block evaluates to the constant `false`, so \
+         reaching it will always panic at runtime with a contract violation.",
+        Some("fn bad(x: i64) -> i64 requires { false } { x }   // always fails"),
+    ),
     // ---- lint -------------------------------------------------------------
     e(
         "L0101",

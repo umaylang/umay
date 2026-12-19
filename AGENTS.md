@@ -5,6 +5,7 @@ Guide for AI coding agents writing, checking, and maintaining UMAY programs.
 ## 1. Core Workflow
 
 - Check fast: `umay check <file.um>` (JSON diagnostics: `--json`)
+- Run unit tests: `umay test <file.um>` (discovers `#[test] fn ...()`)
 - Format: `umay fmt <file.um>`
 - Explain any diagnostic code: `umay explain E0201`
 - Run native binary: `umay run <file.um>` (optimized: `umay build -O3 <file.um>`)

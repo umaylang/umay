@@ -810,7 +810,9 @@ impl Parser {
             && matches!(self.nth_kind(1), TokenKind::LBrace)
         {
             self.advance();
-            invariants.push(self.parse_block());
+            let inv = self.parse_block();
+            super::items::warn_if_const_false_contract(self, &inv, "invariant", "");
+            invariants.push(inv);
         }
         invariants
     }

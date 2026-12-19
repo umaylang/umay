@@ -40,6 +40,17 @@ impl<T> Option<T> {
             Option::None => fallback,
         }
     }
+
+    // The value, or panics when there is none.
+    fn unwrap(self) -> T {
+        return match self {
+            Option::Some(value) => value,
+            Option::None => {
+                panic("called Option::unwrap() on None")
+                loop {}
+            }
+        }
+    }
 }
 
 // A value that is either a success or an error.
@@ -67,6 +78,25 @@ impl<T, E> Result<T, E> {
         return match self {
             Result::Ok(value) => value,
             Result::Err(_) => fallback,
+        }
+    }
+
+    // The success value, or panics when the computation failed.
+    fn unwrap(self) -> T {
+        return match self {
+            Result::Ok(value) => value,
+            Result::Err(_) => {
+                panic("called Result::unwrap() on Err")
+                loop {}
+            }
+        }
+    }
+
+    // The error value as an `Option<E>`.
+    fn err(self) -> Option<E> {
+        return match self {
+            Result::Ok(_) => Option::None,
+            Result::Err(error) => Option::Some(error),
         }
     }
 
