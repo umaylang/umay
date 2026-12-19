@@ -110,7 +110,23 @@ while let Option::Some(item) = next_item(&mut cursor) {
 
 `let ... else` also preserves per-binding `mut` flags, so both `let Option::Some(mut x) = v else { ... }` and `let mut Option::Some(x) = v else { ... }` allow mutating `x`.
 
-## 9. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
+## 9. Function Contracts (`requires` / `ensures`)
+
+Inspired by Design-by-Contract and Anthropic's Rattle, without requiring a separate proof assistant language. Contextual `requires { ... }` and `ensures { ... }` blocks accept plain UMAY boolean expressions:
+
+```umay
+fn divide(a, b: i64) -> i64
+    requires { b != 0i64 }
+    ensures { result * b == a }
+    = a / b
+```
+
+- Works on free functions, `impl` methods, and expression-bodied (`= expr`) functions.
+- `ensures` binds `result` on both tail expressions and early `return` paths (does not intercept `return` inside nested closures).
+- Violations panic with `contract violation: requires/ensures failed in \`<fn>\`` and are caught by `GinApp::dispatch_safe`.
+- Zero overhead when omitted; 100% v1/v2 backward compatible.
+
+## 10. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 
 - `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.
 - `GinApp::serve_epoll(port, max_conns)` / `serve_epoll_default(port)`: Linux O(1) `epoll` event loop (automatically falls back to `serve_poll` on macOS/Windows).

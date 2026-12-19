@@ -528,7 +528,24 @@ impl Parser {
         if self.eat(&TokenKind::Arrow) {
             ret = Some(self.parse_type());
         }
-        let body = if self.at(&TokenKind::LBrace) {
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        loop {
+            if matches!(self.kind(), TokenKind::Ident(s) if s == "requires")
+                && matches!(self.nth_kind(1), TokenKind::LBrace)
+            {
+                self.advance();
+                requires.push(self.parse_block());
+            } else if matches!(self.kind(), TokenKind::Ident(s) if s == "ensures")
+                && matches!(self.nth_kind(1), TokenKind::LBrace)
+            {
+                self.advance();
+                ensures.push(self.parse_block());
+            } else {
+                break;
+            }
+        }
+        let mut body = if self.at(&TokenKind::LBrace) {
             Some(self.parse_block())
         } else if self.eat(&TokenKind::Eq) {
             let expr = self.parse_expr();
@@ -540,6 +557,13 @@ impl Parser {
         } else {
             None
         };
+        if let Some(b) = body.take() {
+            if !requires.is_empty() || !ensures.is_empty() {
+                body = Some(wrap_body_with_contracts(&name, b, requires, ensures, ret.is_some()));
+            } else {
+                body = Some(b);
+            }
+        }
         let end = if body.is_some() { self.prev_span() } else { self.span() };
         let mut attrs = Vec::new();
         if variadic {
@@ -1442,4 +1466,249 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
         }
         _ => {}
     }
+}
+
+/// Builds `if !(<cond_block>) { panic(<msg>) }` as a statement.
+fn contract_check_stmt(cond_block: Block, msg: String) -> Stmt {
+    let sp = cond_block.span;
+    let cond = Expr {
+        kind: ExprKind::Unary {
+            op: UnaryOp::Not,
+            operand: Box::new(Expr { kind: ExprKind::Block(cond_block), span: sp }),
+        },
+        span: sp,
+    };
+    let panic_call = Expr {
+        kind: ExprKind::Call {
+            callee: Box::new(Expr { kind: ExprKind::Ident("panic".into()), span: sp }),
+            args: vec![Expr { kind: ExprKind::StrLit(msg), span: sp }],
+            trailing_comma: false,
+        },
+        span: sp,
+    };
+    let then_block = Block {
+        stmts: vec![Stmt { kind: StmtKind::Expr(panic_call), span: sp }],
+        tail: None,
+        span: sp,
+    };
+    Stmt {
+        kind: StmtKind::Expr(Expr {
+            kind: ExprKind::If {
+                cond: Box::new(cond),
+                then_block,
+                else_branch: None,
+            },
+            span: sp,
+        }),
+        span: sp,
+    }
+}
+
+fn ensures_check_stmts(fn_name: &str, ensures: &[Block]) -> Vec<Stmt> {
+    ensures
+        .iter()
+        .cloned()
+        .map(|b| contract_check_stmt(b, format!("contract violation: ensures failed in `{fn_name}`")))
+        .collect()
+}
+
+fn wrap_expr_with_ensures(val: Expr, fn_name: &str, ensures: &[Block], is_return: bool) -> Expr {
+    let sp = val.span;
+    let mut stmts = Vec::with_capacity(ensures.len() + 1);
+    stmts.push(Stmt {
+        kind: StmtKind::Let(LetStmt {
+            mutable: false,
+            pattern: Pattern {
+                kind: PatternKind::Binding { name: "result".into(), mutable: false, by_ref: None },
+                span: sp,
+            },
+            ty: None,
+            init: Some(val),
+            else_block: None,
+            span: sp,
+        }),
+        span: sp,
+    });
+    stmts.extend(ensures_check_stmts(fn_name, ensures));
+    let res_ident = Expr { kind: ExprKind::Ident("result".into()), span: sp };
+    let tail = if is_return {
+        Expr { kind: ExprKind::Return(Some(Box::new(res_ident))), span: sp }
+    } else {
+        res_ident
+    };
+    Expr {
+        kind: ExprKind::Block(Block { stmts, tail: Some(Box::new(tail)), span: sp }),
+        span: sp,
+    }
+}
+
+fn rewrite_returns_in_block(block: &mut Block, fn_name: &str, ensures: &[Block]) {
+    for stmt in &mut block.stmts {
+        match &mut stmt.kind {
+            StmtKind::Let(l) => {
+                if let Some(init) = &mut l.init {
+                    rewrite_returns_in_expr(init, fn_name, ensures);
+                }
+            }
+            StmtKind::Expr(e) => rewrite_returns_in_expr(e, fn_name, ensures),
+            StmtKind::Item(_) => {}
+        }
+    }
+    if let Some(tail) = &mut block.tail {
+        rewrite_returns_in_expr(tail, fn_name, ensures);
+    }
+}
+
+fn rewrite_returns_in_expr(expr: &mut Expr, fn_name: &str, ensures: &[Block]) {
+    match &mut expr.kind {
+        ExprKind::Return(Some(val)) => {
+            let mut inner = *val.clone();
+            rewrite_returns_in_expr(&mut inner, fn_name, ensures);
+            *expr = wrap_expr_with_ensures(inner, fn_name, ensures, true);
+        }
+        ExprKind::Return(None) => {
+            let sp = expr.span;
+            let mut stmts = ensures_check_stmts(fn_name, ensures);
+            stmts.push(Stmt {
+                kind: StmtKind::Expr(Expr { kind: ExprKind::Return(None), span: sp }),
+                span: sp,
+            });
+            *expr = Expr {
+                kind: ExprKind::Block(Block { stmts, tail: None, span: sp }),
+                span: sp,
+            };
+        }
+        ExprKind::Block(b) | ExprKind::Unsafe(b) | ExprKind::Defer(b) => {
+            rewrite_returns_in_block(b, fn_name, ensures);
+        }
+        ExprKind::If { cond, then_block, else_branch } => {
+            rewrite_returns_in_expr(cond, fn_name, ensures);
+            rewrite_returns_in_block(then_block, fn_name, ensures);
+            if let Some(eb) = else_branch {
+                rewrite_returns_in_expr(eb, fn_name, ensures);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            rewrite_returns_in_expr(scrutinee, fn_name, ensures);
+            for arm in arms {
+                if let Some(g) = &mut arm.guard {
+                    rewrite_returns_in_expr(g, fn_name, ensures);
+                }
+                rewrite_returns_in_expr(&mut arm.body, fn_name, ensures);
+            }
+        }
+        ExprKind::While { cond, body } => {
+            rewrite_returns_in_expr(cond, fn_name, ensures);
+            rewrite_returns_in_block(body, fn_name, ensures);
+        }
+        ExprKind::Loop { body } => rewrite_returns_in_block(body, fn_name, ensures),
+        ExprKind::For { iter, body, .. } => {
+            rewrite_returns_in_expr(iter, fn_name, ensures);
+            rewrite_returns_in_block(body, fn_name, ensures);
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Ref { operand, .. }
+        | ExprKind::Cast { expr: operand, .. }
+        | ExprKind::Try(operand)
+        | ExprKind::Move(operand)
+        | ExprKind::Await { base: operand, .. }
+        | ExprKind::FieldAccess { base: operand, .. } => {
+            rewrite_returns_in_expr(operand, fn_name, ensures);
+        }
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Assign { place: lhs, value: rhs }
+        | ExprKind::AssignOp { place: lhs, value: rhs, .. }
+        | ExprKind::Index { base: lhs, index: rhs } => {
+            rewrite_returns_in_expr(lhs, fn_name, ensures);
+            rewrite_returns_in_expr(rhs, fn_name, ensures);
+        }
+        ExprKind::Call { callee, args, .. } => {
+            rewrite_returns_in_expr(callee, fn_name, ensures);
+            for a in args {
+                rewrite_returns_in_expr(a, fn_name, ensures);
+            }
+        }
+        ExprKind::MethodCall { receiver, args, .. } => {
+            rewrite_returns_in_expr(receiver, fn_name, ensures);
+            for a in args {
+                rewrite_returns_in_expr(a, fn_name, ensures);
+            }
+        }
+        ExprKind::ArrayLit { elems } | ExprKind::Tuple { elems } => {
+            for e in elems {
+                rewrite_returns_in_expr(e, fn_name, ensures);
+            }
+        }
+        ExprKind::ArrayRepeat { value, count } => {
+            rewrite_returns_in_expr(value, fn_name, ensures);
+            rewrite_returns_in_expr(count, fn_name, ensures);
+        }
+        ExprKind::StructLit { fields, base, .. } => {
+            for f in fields {
+                if let Some(v) = &mut f.value {
+                    rewrite_returns_in_expr(v, fn_name, ensures);
+                }
+            }
+            if let Some(b) = base {
+                rewrite_returns_in_expr(b, fn_name, ensures);
+            }
+        }
+        ExprKind::Break(Some(v)) => rewrite_returns_in_expr(v, fn_name, ensures),
+        ExprKind::Range { start, end, .. } => {
+            if let Some(s) = start {
+                rewrite_returns_in_expr(s, fn_name, ensures);
+            }
+            if let Some(e) = end {
+                rewrite_returns_in_expr(e, fn_name, ensures);
+            }
+        }
+        // Do not descend into closures: their `return` belongs to the closure.
+        ExprKind::Closure { .. }
+        | ExprKind::IntLit { .. }
+        | ExprKind::FloatLit { .. }
+        | ExprKind::StrLit(_)
+        | ExprKind::StrInterp(_)
+        | ExprKind::CharLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::Ident(_)
+        | ExprKind::Path(_)
+        | ExprKind::Sizeof { .. }
+        | ExprKind::Break(None)
+        | ExprKind::Continue
+        | ExprKind::Infer => {}
+    }
+}
+
+/// Desugars Rattle-inspired `requires { ... }` / `ensures { ... }` contracts
+/// directly into checked preconditions and postconditions on the function body.
+fn wrap_body_with_contracts(
+    fn_name: &str,
+    mut body: Block,
+    requires: Vec<Block>,
+    ensures: Vec<Block>,
+    has_ret: bool,
+) -> Block {
+    if !ensures.is_empty() {
+        let tail_is_return = matches!(
+            body.tail.as_deref().map(|e| &e.kind),
+            Some(ExprKind::Return(_))
+        );
+        rewrite_returns_in_block(&mut body, fn_name, &ensures);
+        if !tail_is_return {
+            if let Some(tail) = body.tail.take() {
+                body.tail = Some(Box::new(wrap_expr_with_ensures(*tail, fn_name, &ensures, false)));
+            } else if !has_ret {
+                body.stmts.extend(ensures_check_stmts(fn_name, &ensures));
+            }
+        }
+    }
+    if !requires.is_empty() {
+        let mut prefix: Vec<Stmt> = requires
+            .into_iter()
+            .map(|b| contract_check_stmt(b, format!("contract violation: requires failed in `{fn_name}`")))
+            .collect();
+        prefix.extend(body.stmts);
+        body.stmts = prefix;
+    }
+    body
 }
