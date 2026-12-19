@@ -126,6 +126,18 @@ fn divide(a, b: i64) -> i64
 - Violations panic with `contract violation: requires/ensures failed in \`<fn>\`` and are caught by `GinApp::dispatch_safe`.
 - Zero overhead when omitted; 100% v1/v2 backward compatible.
 
+Loop `invariant { ... }` clauses work on `while`, `while let`, `loop`, and `for` (contextual keyword, checked at the start of every iteration):
+
+```umay
+while i < 5i64
+    invariant { i >= 0i64 }
+{
+    i = i + 1i64
+}
+```
+
+Bidirectional expected-type hinting also applies to both free-function calls (`f(Option::None)`) and method calls (`store.set_opt(Option::None)`).
+
 ## 10. Non-blocking Gin Web Framework (`stdlib/gin.um`) & WebSocket (`stdlib/ws.um`)
 
 - `GinApp::serve_poll(port, max_conns)` / `serve_poll_default(port)`: single-process, zero-`fork()`, `poll()`-multiplexed HTTP/1.1 keep-alive server with graceful `SIGTERM`/`SIGINT` shutdown and idle connection eviction.

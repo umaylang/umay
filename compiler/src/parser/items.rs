@@ -1469,7 +1469,7 @@ fn apply_attrs(item: &mut Item, attrs: Vec<Attribute>, pub_keyword: bool, p: &mu
 }
 
 /// Builds `if !(<cond_block>) { panic(<msg>) }` as a statement.
-fn contract_check_stmt(cond_block: Block, msg: String) -> Stmt {
+pub(super) fn contract_check_stmt(cond_block: Block, msg: String) -> Stmt {
     let sp = cond_block.span;
     let cond = Expr {
         kind: ExprKind::Unary {

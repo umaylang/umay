@@ -611,7 +611,42 @@ impl FnChecker<'_, '_> {
         hint: Option<crate::types::TyId>,
     ) -> HirExpr {
         let recv = self.check_expr(receiver);
-        let arg_hirs: Vec<HirExpr> = args.iter().map(|a| self.check_expr(a)).collect();
+        let hint_params: Vec<crate::types::TyId> = {
+            let base = self.strip_refs(recv.ty);
+            if let Some(tname) = self.nominal_name(base) {
+                if let Some(&fid) = self.cx.methods.get(&(tname, method.to_string())) {
+                    let subst = self.instance_of(base);
+                    self.cx
+                        .hir
+                        .fns
+                        .iter()
+                        .find(|f| f.id == fid && f.has_self)
+                        .map(|f| {
+                            f.params
+                                .iter()
+                                .skip(1)
+                                .map(|t| self.cx.cx.substitute(*t, &subst))
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        };
+        let arg_hirs: Vec<HirExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let h = hint_params
+                    .get(i)
+                    .copied()
+                    .filter(|t| !self.cx.cx.is_error(*t));
+                self.check_expr_hinted(a, h)
+            })
+            .collect();
 
         // A trait object has no nominal `impl` to resolve: dispatch goes through
         // its vtable slot as an ordinary indirect call.

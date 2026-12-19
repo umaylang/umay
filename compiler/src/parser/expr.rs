@@ -481,7 +481,9 @@ impl Parser {
             TokenKind::Keyword(Keyword::While) => self.parse_while(),
             TokenKind::Keyword(Keyword::Loop) => {
                 self.advance();
-                let body = self.parse_block();
+                let invariants = self.parse_loop_invariants();
+                let mut body = self.parse_block();
+                prepend_loop_invariants(&mut body, &invariants);
                 let span = start.to(body.span);
                 Expr { kind: ExprKind::Loop { body }, span }
             }
@@ -490,7 +492,9 @@ impl Parser {
                 let pattern = self.parse_pattern();
                 self.expect(TokenKind::Keyword(Keyword::In), "E0320", "`for` loop");
                 let iter = self.parse_condition();
-                let body = self.parse_block();
+                let invariants = self.parse_loop_invariants();
+                let mut body = self.parse_block();
+                prepend_loop_invariants(&mut body, &invariants);
                 let span = start.to(body.span);
                 Expr { kind: ExprKind::For { pattern, iter: Box::new(iter), body }, span }
             }
@@ -799,6 +803,17 @@ impl Parser {
         expr
     }
 
+    fn parse_loop_invariants(&mut self) -> Vec<Block> {
+        let mut invariants = Vec::new();
+        while matches!(self.kind(), TokenKind::Ident(s) if s == "invariant")
+            && matches!(self.nth_kind(1), TokenKind::LBrace)
+        {
+            self.advance();
+            invariants.push(self.parse_block());
+        }
+        invariants
+    }
+
     fn parse_while(&mut self) -> Expr {
         let start = self.span();
         self.advance(); // while
@@ -806,7 +821,9 @@ impl Parser {
             let pat = self.parse_pattern();
             self.expect(TokenKind::Eq, "E0320", "`while let`");
             let scrutinee = self.parse_condition();
-            let body = self.parse_block();
+            let invariants = self.parse_loop_invariants();
+            let mut body = self.parse_block();
+            prepend_loop_invariants(&mut body, &invariants);
             let end = body.span;
             let span = start.to(end);
             let match_expr = Expr {
@@ -844,7 +861,9 @@ impl Parser {
             return Expr { kind: ExprKind::Loop { body: loop_body }, span };
         }
         let cond = self.parse_condition();
-        let body = self.parse_block();
+        let invariants = self.parse_loop_invariants();
+        let mut body = self.parse_block();
+        prepend_loop_invariants(&mut body, &invariants);
         let span = start.to(body.span);
         Expr { kind: ExprKind::While { cond: Box::new(cond), body }, span }
     }
@@ -1145,4 +1164,19 @@ impl Parser {
         }
         Pattern { span: path.span, kind: PatternKind::Variant { path, kind: VariantPatternKind::Unit } }
     }
+}
+
+/// Prepends Rattle-inspired `invariant { ... }` checks at the start of each loop
+/// iteration so both normal flow and `continue` paths verify the invariant.
+fn prepend_loop_invariants(body: &mut Block, invariants: &[Block]) {
+    if invariants.is_empty() {
+        return;
+    }
+    let mut prefix: Vec<Stmt> = invariants
+        .iter()
+        .cloned()
+        .map(|b| super::items::contract_check_stmt(b, "contract violation: loop invariant failed".into()))
+        .collect();
+    prefix.extend(std::mem::take(&mut body.stmts));
+    body.stmts = prefix;
 }
